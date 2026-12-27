@@ -329,10 +329,23 @@ def i1_stop_before_derive(ctx):
 
 @case
 def i2_stop_in_es_index(ctx):
+    from sherpa.es import indices
     from sherpa.ingest import background
     _prep(ctx)
     _edit_source(ctx)
-    return _stop_run(ctx, _sync(ctx), hook=(lambda m, p: m == "PUT", background.request_stop))
+    measure, measure_size = indices._es_free_bytes, indices._store_bytes
+
+    def ample_free(*args, **kwargs):
+        # 進み具合・ログに添えるだけの計測（recheck=False）は、期待値に空きの表示を混ぜないため元のまま
+        return 1024 ** 4 if kwargs.get("recheck", True) else measure(*args, **kwargs)
+
+    def small_size(names):
+        measure_size(names)   # ES への問い合わせの記録（期待値の calls）を減らさないため、本物も呼ぶ
+        return 1024 ** 2
+
+    # 偽の ES は空きも索引の大きさも返さず、どちらが欠けても索引の書き込みより前に low_disk で止まる。計測値だけを与え、容量の判定は本物を通す。
+    with mock.patch.object(indices, "_es_free_bytes", ample_free), mock.patch.object(indices, "_store_bytes", small_size):
+        return _stop_run(ctx, _sync(ctx), hook=(lambda m, p: m == "PUT", background.request_stop))
 
 
 @case

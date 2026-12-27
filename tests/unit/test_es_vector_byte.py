@@ -76,7 +76,7 @@ def test_index_world_records_quant_and_rebuild_sends_the_same_bytes(monkeypatch,
     build.index_world("w", row=offline_row("w"))
     first = list(sent)
     assert captured["quant"] == embeddings.ES_VECTOR_QUANT
-    assert first and all(b["embedding"] == [42, -85, 127, 5] for b in first) and len(embed_calls) == 1
+    assert first and all(b["embedding"] == "2aab7f05" for b in first) and len(embed_calls) == 1
     key = embed_cache._chunk_key(ec, "本文")
     assert embed_cache._embed_cache_db_path("w").name == "embed_cache.i8.sqlite3"
     assert embed_cache._embed_cache_lookup_batch("w", [key], 4)[key] == array("b", [42, -85, 127, 5])
@@ -89,7 +89,7 @@ def test_vector_update_batches_sends_bytes_and_skips_unusable():
     payloads = missing_vectors._vector_update_batches(["a", "b"], [array("f", [0.5, 1.0]), array("f", [0.0, 0.0])])
     lines = "".join(payloads).strip().split("\n")
     assert json.loads(lines[0]) == {"update": {"_id": "a"}}
-    assert json.loads(lines[1]) == {"doc": {"embedding": [64, 127], "vector_status": "ok"}}
+    assert json.loads(lines[1]) == {"doc": {"embedding": "407f", "vector_status": "ok"}}
     assert len(lines) == 2
 
 
@@ -284,3 +284,16 @@ def test_resume_skips_run_stopped_for_low_disk(monkeypatch):
     monkeypatch.setattr(resume, "_start_sync", lambda wid, op="refresh", payload=None: started.append(wid) or True)
     monkeypatch.setattr(resume, "enabled", lambda: True)
     assert resume.resume_interrupted() == ["b"] and started == ["b"]
+
+
+def test_flush_only_targets_large_vector_writes_and_tolerates_unavailable_es(monkeypatch):
+    calls = []
+
+    def fail(method, path):
+        calls.append((method, path))
+        raise TimeoutError
+
+    monkeypatch.setattr(base, "_req", fail)
+    bulk.flush_vectors("small", 1, 4096)
+    bulk.flush_vectors("active-b", 1024, 4096)
+    assert calls == [("POST", "/active-b/_flush")]

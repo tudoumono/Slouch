@@ -15,8 +15,8 @@ from test_embed_keep import _sent, _vec
 from test_infinity_ahead import HEAD, _cached, _expected, many  # noqa: F401
 from test_infinity_embedding import W, _build, env  # noqa: F401
 
-from sherpa import corpus_docs, embedding_choice, embeddings, es_publish, llm, metering, worlds
-from sherpa.es import checkpoints, embed_early, embed_keep, indices, partial
+from sherpa import corpus_docs, embed_request, embedding_choice, embeddings, es_publish, llm, metering, worlds
+from sherpa.es import checkpoints, embed_early, embed_fill, embed_keep, indices, partial
 from sherpa.ingest import background
 from sherpa.ingest.derived import publish
 from sherpa.ingest.runs import full_run
@@ -29,6 +29,7 @@ def early(many, monkeypatch):  # noqa: F811
     monkeypatch.setattr(corpus_docs, "_iter_world_documents", lambda w, *, files, **kw: iter(
         [{"name": rel, "rel": rel, "ext": ".md", "branch": "office"} for _rp, rel in files]))
     monkeypatch.setattr(checkpoints, "_cache_free_bytes", lambda world: None)   # 実機のディスクの空きに左右されない
+    monkeypatch.setattr(embed_fill, "_isolated_at", {})   # プロセスの間残るので、拒まれた文を次の試験へ持ち越さない
     with binding.select(W, many.slot):
         many.early = embed_early.EarlyEmbed(W)
         yield many
@@ -236,6 +237,11 @@ def test_only_documents_the_index_would_embed_are_sent(many, monkeypatch, tmp_pa
     assert sorted(_sent(many.env)) == ["架空のメモ", "架空の設計"]
 
 
+def _without_refs(texts) -> list:
+    """要求の文から、モデルの照合に毎回添える決まった文を除いたもの。"""
+    return [t for t in texts if t not in embed_keep.REF_TEXTS]
+
+
 def test_pending_duplicate_does_not_retry_a_failed_request(stage, monkeypatch):
     send, attempts = llm.urlopen_no_redirect, []
     release = threading.Event()
@@ -243,7 +249,7 @@ def test_pending_duplicate_does_not_retry_a_failed_request(stage, monkeypatch):
     def refuse(request, timeout=None):
         texts = json.loads(request.data)["input"]
         if HEAD in texts:
-            attempts.append(texts)
+            attempts.append(_without_refs(texts))
             release.wait(2)
             raise urllib.error.HTTPError(request.full_url, 422, "", {}, io.BytesIO())
         return send(request, timeout)
@@ -256,25 +262,71 @@ def test_pending_duplicate_does_not_retry_a_failed_request(stage, monkeypatch):
     stage.early._ahead.drain()
     for rel in ("d00.md", "d04.md"):
         stage.early.add(Path(rel), rel)
-    stage.early.finish()
-    assert len(attempts) == 1
+    assert stage.early.finish() is None
+    # まとめて 1 回と、原因を決めるための単独の 1 回だけ。処理待ちの重複（d02）と、後から来た重複（d00）では送らない
+    assert attempts == [[HEAD, "本文01"], [HEAD]]
+    assert sorted(t for t in stage.bodies if t.startswith("本文")) == ["本文01", "本文03", "本文04"]
 
 
 def test_three_refused_groups_prevent_new_sends_in_index_step(stage, monkeypatch):
+    attempts = _refuse(monkeypatch, lambda t: t.startswith("本文"))
+    names = sorted(stage.texts)
+    texts = [stage.texts[rel] for rel in names[:6]]
+    for rel in names[:6]:
+        stage.early.add(Path(rel), rel)
+    stage.early._ahead.drain()
+    # 3 まとまりをまとめて 1 回ずつと、6 件を単独で 1 回ずつ。同じ内容は 2 回送らない（並列なので順は問わない）
+    expected = sorted([texts[0:2], texts[2:4], texts[4:6], *([t] for t in texts)])
+    assert sorted(map(_without_refs, attempts)) == expected
+    assert stage.bodies.count(embed_request._CONTROL_TEXT) == 6   # まとまりごとに、切り分けの前と後の 2 回
+    sent = list(stage.bodies)
+    for rel in names[6:]:      # 見限った後は、MD 化の続きも索引の段も送らない
+        stage.early.add(Path(rel), rel)
+    rs = _es_stage(stage)
+    assert len(attempts) == len(expected) and stage.bodies == sent
+    assert rs.es_held is None and stage.env.es["B"].created == []
+    assert rs.esr["error"] == "embedding_incomplete" and rs.esr["embed_failed"] == len(texts)
+
+
+def _refuse(monkeypatch, bad) -> list:
+    """`bad(文)` が真の文を含む要求を 422 で拒む。拒んだ要求の文を溜める列を返す。"""
     send, attempts = llm.urlopen_no_redirect, []
 
     def refuse(request, timeout=None):
         texts = json.loads(request.data)["input"]
-        if any(t.startswith("本文") for t in texts):
+        if any(bad(t) for t in texts):
             attempts.append(texts)
             raise urllib.error.HTTPError(request.full_url, 422, "", {}, io.BytesIO())
         return send(request, timeout)
 
     monkeypatch.setattr(llm, "urlopen_no_redirect", refuse)
+    return attempts
+
+
+def test_mostly_refused_early_groups_leave_no_sends_to_the_index_step(stage, monkeypatch):
+    # 2 つ目のまとまりの 1 件だけが通る: 全部の拒否は続かないが、過半は拒まれている
+    attempts = _refuse(monkeypatch, lambda t: t.startswith("本文") and t != "本文02")
     for rel in sorted(stage.texts)[:6]:
         stage.early.add(Path(rel), rel)
+    assert stage.early.finish() is None
+    sent = list(attempts)
+    assert sent
     rs = _es_stage(stage)
-    assert len(attempts) == 3 and rs.es_held is None
+    assert attempts == sent
+    assert rs.es_held is None and rs.esr["error"] == "embedding_incomplete" and stage.env.es["B"].created == []
+
+
+def test_scattered_refusals_in_three_groups_do_not_stop_the_rest(stage, monkeypatch):
+    bad = {"本文01", "本文03", "本文05"}
+    attempts = _refuse(monkeypatch, bad.__contains__)
+    _add_all(stage)
+    assert stage.early.finish() is None
+    sent = list(attempts)
+    result = _es_stage(stage).es_held.finish()
+    assert result.get("error") is None and result["vectors_missing"] == len(bad)
+    assert attempts == sent
+    texts = set(stage.texts.values())
+    assert sorted(t for t in _sent(stage.env) if t in texts) == sorted(texts - bad)   # 切り分けの決まった文は除く
 
 
 def _resume(r, names) -> None:
@@ -301,6 +353,22 @@ def test_resumed_run_sends_only_the_uncached_texts_early(stage):
     assert (result["embedded"], result["reused"]) == (len(names) - 4, 4)
     assert sorted(_sent(stage.env)) == sorted(stage.texts.values())
     _assert_published(stage)
+
+
+def test_single_refusals_among_cached_texts_do_not_stop_a_resumed_run(stage, monkeypatch):
+    """保存済みの文を除いて送った残りが 1 件だけのまとまりは、拒まれても全部の拒否の連続に数えない。"""
+    names = sorted(stage.texts)
+    _resume(stage, names[:6])
+    bad = ["本文07", "本文08", "本文09"]
+    attempts = _refuse(monkeypatch, bad.__contains__)
+    for cached, new in zip(names[:5], names[6:11]):
+        stage.early.add(Path(cached), cached)
+        stage.early.add(Path(new), new)
+        stage.early._ahead.drain()   # 処理待ちの上限で、索引の段へ回る分を出さない
+    assert [_without_refs(texts) for texts in attempts] == [[t] for t in bad]
+    result = _es_stage(stage).es_held.finish()
+    assert result.get("error") is None and result["vectors_missing"] == len(bad)
+    assert len(attempts) == len(bad)
 
 
 def test_partially_cached_group_without_a_stored_mark_is_left_for_index_step(stage, monkeypatch):

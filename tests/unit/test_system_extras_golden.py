@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import functools
+import json
 
 import pytest
 
@@ -59,3 +60,18 @@ def test_the_case_runner_restores_what_it_replaces():
             llm._NO_REDIRECT_OPENER, audit.start_audit, secrets.token_urlsafe, psycopg.connect,
             probes._ENDPOINT_TEST_TIMEOUT_S) == names
     assert dict(os.environ) == env
+
+
+def test_embed_table_max_rows_save_reload_and_reset():
+    key = "embed_table_max_rows"
+    path = "/admin/settings"
+    invalid = (0, 51, True, "50", 1.5)
+    requests = [["GET", path], ["PUT", path, {key: 1}], ["PUT", path, {key: 50}]]
+    requests.extend(["PUT", path, {key: value}] for value in invalid)
+    requests.extend([["GET", path], ["PUT", path, {key: None}], ["GET", path]])
+    responses = dg.case_run({"requests": requests})["responses"]
+    assert [code for code, _ in responses] == [200] * 3 + [422] * len(invalid) + [200] * 3
+    values = [json.loads(body)[key] for code, body in responses if code == 200]
+    assert values[0] == {"configured": None, "effective": 20, "default": 20, "min": 1, "max": 50}
+    assert [v["effective"] for v in values] == [20, 1, 50, 50, 20, 20]
+    assert values[-1] == values[0]

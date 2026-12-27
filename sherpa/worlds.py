@@ -8,7 +8,6 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import os
-import stat as stat_mod
 from pathlib import Path
 from typing import NamedTuple
 
@@ -16,6 +15,7 @@ from . import mcp_context
 from . import scope_infer as _scope_infer
 from .grep_tool import valid_world  # 識別子の許容文字（パストラバーサル防止）
 from .ingest import text_kind
+from .worlds_fs_kind import is_dir_strict as _is_dir_strict, lstat_kind as _lstat_kind
 
 
 def semantic_dir(world_id: str) -> Path:
@@ -147,7 +147,15 @@ def archives_dir(world_id: str) -> Path:
     木の構成がそのまま doc_id（`<アーカイブの相対パス>/<中のパス>`）になる（`scope_infer.safe_files(..., also=archives_dir(world_id))` で列挙に合流する）。
     """
     from .publication.sources import available
-    return derived_dir(world_id) / ("archives" if available(world_id) else ".unavailable/archives")
+    return archives_storage_dir(world_id) if available(world_id) else derived_dir(world_id) / ".unavailable/archives"
+
+
+def archives_storage_dir(world_id: str) -> Path:
+    """展開先の物理パス（原本との一致を確かめない）。除外規則の種別の判定（lstat だけ）専用。
+    一致の確認自体が除外規則の写しを使うため、規則を作る側が `archives_dir` を呼ぶと確認が自分を待って止まる。
+    守ること: 中身・一覧を読む経路では使わず、`archives_dir` を使う。
+    """
+    return derived_dir(world_id) / "archives"
 
 
 def archives_work_dir(world_id: str) -> Path:
@@ -489,12 +497,6 @@ def resolve_external_world(world_id: str, *, registry_row=_UNSET,
     return ExternalWorldResolution("not_found", None)
 
 
-def _is_dir_strict(p: Path) -> bool:
-    """`os.lstat()` でディレクトリかどうかを判定する（symlink は辿らない）。何も握りつぶさず、`FileNotFoundError` も他の `OSError` も呼び出し元へ伝播させる（扱いの分岐は呼び出し元の責務）。"""
-    st = os.lstat(p)
-    return stat_mod.S_ISDIR(st.st_mode)
-
-
 def discover_fs_world_ids_strict() -> list:
     """fixtures／dev KB 直下の資料フォルダ ID 一覧（ファイルシステム列挙のみ・DB を触らない）。登録済みかは問わない。
     予期しない例外（権限エラー等）は `ExternalResolverError` で通知する（ENOENT だけ skip）。
@@ -534,21 +536,6 @@ def discover_fs_world_ids_strict() -> list:
                 raise ExternalResolverError(f"cannot stat {d}") from e
             out.add(d.name)
     return sorted(out)
-
-
-def _lstat_kind(p) -> str | None:
-    """`os.lstat()` ベースで種別（`"dir"`／`"file"`／`"symlink"`／`None`）を返す。ENOENT だけは `None`、それ以外の `OSError` は呼び出し元へ伝播させる。"""
-    try:
-        st = os.lstat(p)
-    except FileNotFoundError:
-        return None
-    if stat_mod.S_ISLNK(st.st_mode):
-        return "symlink"
-    if stat_mod.S_ISDIR(st.st_mode):
-        return "dir"
-    if stat_mod.S_ISREG(st.st_mode):
-        return "file"
-    return None
 
 
 def _has_any_file(root: Path, *, strict: bool = False) -> bool:
@@ -700,7 +687,7 @@ def register(world_id: str, root_path: str, label=None, storage_mode="external_r
         try:
             # `_run_locked` の失敗（`failed` の返却・途中の例外）はどちらも `finally` の cleanup 後に伝播させる（registry 行だけが残る孤児状態を作らない）
             res = full_run._run_locked(world_id, reflect=reflect, created_by="admin",
-                                     run_id=run_id, on_run_id=on_run_id)
+                                     run_id=run_id, on_run_id=on_run_id, initial_registration=True)
             if res.get("interrupted"):  # 停止要求による中断は失敗ではない＝登録は残し、起動時の自動再開が続きを取り込む
                 registered_ok = True
                 return res

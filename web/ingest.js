@@ -71,7 +71,7 @@ async function loadList() {
       + '<p>一覧とグラフも更新します。全体を作り直す場合も、本文と設定が一致し、接続先が同じと確認できる埋め込みは再利用します。</p></div>'
       + `<button class="btn-secondary" data-choice="defer" data-world="${esc(w.world_id)}">埋め込みなしで取り込む</button></div>`
       + '<div class="folder-actions"><div><b>埋め込みだけ追加</b>'
-      + '<p>原本と公開中の索引に変更がない場合に、不足分だけを作成します。</p></div>'
+      + '<p>取り込み済みの資料だけに埋め込みを追加します。後から増えた資料は次の取り込みで反映します。</p></div>'
       + `<button class="btn-secondary cost-caution" data-choice="fill" data-world="${esc(w.world_id)}">不足分を作成</button></div></details>`
       + '<section class="folder-individual" aria-label="個別更新"><div class="individual-title"><b>個別更新（任意）</b>'
       + '<span>必要な操作だけ選べます。両方行う場合は、一覧の更新後にグラフを再構築します。</span></div>'
@@ -126,9 +126,11 @@ function confirmDiskSpace(box, body) {
       if (d.unchanged) {
         box.innerHTML = '<div class="dline">変更されたファイルは見つかりませんでした（追加のディスクはほぼ要りません）</div>';
       } else {
-        const head = `<div class="dline">${esc(d.files)} 件を取り込む見込みです${d.changed_files != null ? `（うち変更・追加 ${esc(d.changed_files)} 件）` : ''}</div>`;
+        const head = d.mode === 'fill'
+          ? `<div class="dline">公開中の索引で埋め込みが不足している断片は ${esc(d.missing)} 件です。</div>`
+          : `<div class="dline">${esc(d.files)} 件を取り込む見込みです${d.changed_files != null ? `（うち変更・追加 ${esc(d.changed_files)} 件）` : ''}</div>`;
         const tail = warn ? '<div class="dline">このまま始めると、途中でディスクが足りなくなって止まるおそれがあります。空きを増やしてからの取り込みをおすすめします。</div>' : '';
-        const valve = '<div class="dline">取り込み中に全文検索や検索用データの置き場の空きが10GBを切ると、安全のため取り込みを途中で止めます。</div>';
+        const valve = '<div class="dline">取り込み中に全文検索や検索用データの置き場の空きが10GiBを切ると、安全のため取り込みを途中で止めます。</div>';
         box.innerHTML = head + lines + tail + valve;
       }
       if (warn) { actions([['それでも始める', 'btn-primary mini', true], ['やめる', 'btn-ghost mini', false]]); return; }
@@ -138,7 +140,15 @@ function confirmDiskSpace(box, body) {
       if (done) return;
       let d;
       try { d = await api('POST', '/worlds/disk-estimate', body, { timeoutMs: 10000 }); }
-      catch { d = null; }
+      catch (e) {
+        if (!done && e.status === 409) {
+          box.hidden = false; box.className = 'diskbox warn';
+          box.textContent = e.message;
+          finish(false);
+          return;
+        }
+        d = null;
+      }
       if (done) return;
       if (d?.state === 'counting') { counting(d); timer = setTimeout(poll, _DISK_POLL_MS); return; }
       if (d?.state !== 'ready' || !['ok', 'tight', 'short'].includes(d.status) || !Array.isArray(d.lines)) {
@@ -168,9 +178,9 @@ async function register() {
   if (!_chosen) return;
   const path = _chosen, label = $('label').value.trim();
   const defer = $('reg-defer').checked;
-  if (defer && !confirm('埋め込みを後回しにします。保存済みの埋め込みを再利用できない部分は、不足分を作成するまで意味で検索できません。次の通常取り込みでは費用がかかる場合があります。続けますか？')) return;
+  if (defer && !confirm('資料の埋め込みを後回しにします。Infinity・Ollama ではモデル確認用の固定文を送ることがあります。保存済みの埋め込みを再利用できない部分は、不足分を作成するまで意味で検索できません。次の通常取り込みでは費用がかかる場合があります。続けますか？')) return;
   $('regmsg').textContent = ''; $('regbtn').disabled = true; $('diffout').innerHTML = '';
-  if (!await confirmDiskSpace($('regdisk'), { path })) { $('regbtn').disabled = !_chosen; return; }
+  if (!await confirmDiskSpace($('regdisk'), { path, label, defer_embedding: defer })) { $('regbtn').disabled = !_chosen; return; }
   try {
     // 登録は即受付・取り込みは背景で継続する（`run_id`/`joined` のみ返る）。完了状況は下段（取り込み状況）の行が数秒間隔でポーリングして表示する（`loadStat` 参照）。
     const url = defer ? '/worlds?defer_embedding=true' : '/worlds';

@@ -91,7 +91,8 @@ def test_service_group_selection_is_exact(page, web_base_url):
     expect(page.get_by_role("button", name="選択した 5 件を確認")).to_be_in_viewport()
     expect(page.get_by_role("checkbox", name="有料の経路を含める")).to_be_in_viewport()
     groups.first.get_by_role("button", name="全選択").click()
-    expect(page.locator(".ops-group input:checked")).to_have_count(9)
+    expect(groups.first.locator('input[data-item="mcp.sample_es"]:checked')).to_have_count(1)
+    expect(page.locator(".ops-group input:checked")).to_have_count(10)
     page.get_by_role("button", name="選択をすべて解除").click()
     expect(page.locator(".ops-group input:checked")).to_have_count(0)
 

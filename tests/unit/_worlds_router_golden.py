@@ -7,7 +7,7 @@
 - 差し替えるのは外部境界と依存先だけ: ログインと管理者の判定（入口の `_current_user`・`_require_admin`）・プレビューの組み立て
   （入口の `build_preview`・`build_preview_graph`）・資料フォルダの名前の解決と検証（入口の `_resolve_world`・`valid_world`。
   本物を呼んで呼ばれた順だけ記録する）・`sherpa.store` の読み書き（メモリの中の偽物）・背景の受付・資料フォルダの解決と
-  差分・ディスクの見積もり・ファイルの状態・稼働状況と OCR・原本の場所・フォルダの集計・優先と除外の印・失敗の一覧・時計・
+  差分・ディスクの見積もり・ファイルの状態・稼働状況と OCR・Infinity の復旧と OCR の追加埋め込みの状態・原本の場所・フォルダの集計・優先と除外の印・失敗の一覧・時計・
   Postgres への接続（呼ばれたら失敗させる）。このモジュール自身の関数は差し替えない。フォルダは一時フォルダの実物を使う。
 - 持つ値: 応答の状態コード・本文の生の文字列（鍵の並びを見る）・Content-Type・依存先の呼ばれた順と引数・`sherpa` のログ・
   一時フォルダの前後の差・直接呼んだ関数の戻り値か例外。
@@ -260,8 +260,9 @@ def _deps_fakes(w: World) -> list[tuple[Any, str, Any]]:
     """`sherpa.store` 以外の外部境界と依存先の偽物（[モジュール, 名前, 値]）。"""
     import psycopg
 
-    from sherpa import corpus_docs, disk_estimate, doc_ledger, file_state, path_rules, world_admin_service, worlds
-    from sherpa.ingest import background, ocr_switch, ocr_engine, worker_status; from sherpa.ingest.derived import ocr_routes, publish
+    from sherpa import (corpus_docs, disk_estimate, doc_ledger, file_state, infinity_recovery, path_rules,
+                        world_admin_service, worlds)
+    from sherpa.ingest import background, ocr_followup, ocr_switch, ocr_engine, recovery_context, worker_status; from sherpa.ingest.derived import ocr_routes, publish
     from sherpa.ingest.runs import failed_list
     from sherpa.store import ocr_jobs, ocr_remaining
 
@@ -332,6 +333,12 @@ def _deps_fakes(w: World) -> list[tuple[Any, str, Any]]:
         (ocr_remaining, "summary", ans("ocr_remaining.summary", {
             "counted": True, "shown": True, "enabled": True, "scan_pages": 3, "embedded_images": 7, "counting": False,
             "workers": 2, "samples": 9, "min_samples": 5, "seconds_per_item": 4.0, "eta_seconds": 20.0})),
+        (recovery_context, "job_of", rec("recovery_context.job_of", lambda wid, run_id: w.answer(
+            "recovery_context.job_of", f"job-{wid}-{run_id}", wid))),
+        (infinity_recovery, "status", ans("infinity_recovery.status", {
+            "state": "manual", "last_reason": "timeout", "consecutive": 3, "total_checks": 5})),
+        (ocr_followup, "summary", ans("ocr_followup.summary", {
+            "state": "pending", "reason": None, "pending": 2, "failed": 0, "done": 5, "bytes_added": 2048})),
         (doc_ledger, "original_path", rec("doc_ledger.original_path", original_path)),
         (worlds, "discover_world_ids", ans("worlds.discover_world_ids", ["v1", "w2"])),
         (worlds, "world_label", ans("worlds.world_label", "表示名")),
@@ -405,7 +412,7 @@ def world(spec: dict):
 
     from sherpa import store
 
-    base, summary = part("base"), part("run_summary")
+    base, summary, status = part("base"), part("run_summary"), part("status")
     tmp = Path(os.path.realpath(tempfile.mkdtemp(prefix="worlds-router-golden-")))
     _build_fs(tmp, spec)
     w = World(spec, tmp)
@@ -421,6 +428,7 @@ def world(spec: dict):
     w.logs = tap.seen
     user = spec.get("user", ADMIN)
     saved_cache, saved_locks = dict(summary._run_state_cache), dict(summary._run_state_locks)
+    saved_jobs = dict(status._recovery_jobs)
 
     def current_user(request, **kw):
         w.log("current_user", user if isinstance(user, str) else user["uid"])
@@ -449,6 +457,7 @@ def world(spec: dict):
     try:
         summary._run_state_cache.clear()
         summary._run_state_locks.clear()
+        status._recovery_jobs.clear()
         patches.set(base, "_current_user", current_user)
         patches.set(base, "_require_admin", require_admin)
         patches.set(base, "build_preview", preview("build_preview"))
@@ -468,6 +477,8 @@ def world(spec: dict):
         summary._run_state_cache.update(saved_cache)
         summary._run_state_locks.clear()
         summary._run_state_locks.update(saved_locks)
+        status._recovery_jobs.clear()
+        status._recovery_jobs.update(saved_jobs)
         logger.removeHandler(tap)
         logger.setLevel(saved_level)
         os.environ.clear()

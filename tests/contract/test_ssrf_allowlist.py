@@ -17,6 +17,7 @@ import pathlib
 import re
 import urllib.request
 from array import array
+from types import SimpleNamespace
 
 import pytest
 
@@ -382,7 +383,8 @@ def test_embeddings_ollama_sends_post_json_body_within_no_proxy_requests_context
         captured["ctx"] = llm._no_proxy_ctx.get()
         return _Resp()
 
-    monkeypatch.setattr(llm._NO_REDIRECT_NO_PROXY_OPENER, "open", _fake_open)
+    # 実 opener の open を差し替えると、復元時にクラス側の guard がインスタンス属性として残り後続テストへ漏れる
+    monkeypatch.setattr(llm, "_NO_REDIRECT_NO_PROXY_OPENER", SimpleNamespace(open=_fake_open))
 
     c = embeddings.cfg(None, system_settings={"ollama_embed_url": "http://127.0.0.1:11434"})
     assert c is not None and c["provider"] == "ollama"

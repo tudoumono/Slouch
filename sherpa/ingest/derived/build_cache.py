@@ -45,9 +45,28 @@ def _content_hash(run: build_run._BuildRun, rp: Path, rel: str) -> str | None:
 
 
 def _conv_cache_primary_hit(run: build_run._BuildRun, rp: Path, rel: str):
-    """一次のパス鍵を照合する。返値 `(キー, ヒット|None)`。"""
+    """一次のパス鍵を、自分の置き場、もう一方の検索データの置き場の順に照合する。返値 `(キー, ヒット|None)`。"""
     key = _source_key(run, rp, rel)
-    return key, (conv_cache._conv_cache_lookup(run.conv_cache_root, rel, key) if key is not None else None)
+    if key is None:
+        return None, None
+    hit = conv_cache._conv_cache_lookup(run.conv_cache_root, rel, key)
+    if hit is None and run.conv_cache_shared_root is not None:
+        hit = conv_cache._conv_cache_lookup(run.conv_cache_shared_root, rel, key)
+        if hit is not None and (hit[0].get("password_protected") or hit[0].get("legacy_failure")):
+            hit = None   # 変換できなかった知らせは、それぞれの側で確かめる
+    return key, hit
+
+
+def _is_shared_hit(run: build_run._BuildRun, content_dir: Path) -> bool:
+    return run.conv_cache_shared_root is not None and Path(content_dir).is_relative_to(run.conv_cache_shared_root)
+
+
+def _keep_shared_hit(run: build_run._BuildRun, fs: build_run._FileState, rep_delta: dict, content_dir: Path) -> None:
+    """もう一方の検索データから戻した一式を、自分の置き場にもリンクで残す（相手が消えても次の更新で使えるように）。"""
+    if _is_shared_hit(run, content_dir):
+        conv_cache._conv_cache_store(
+            run.conv_cache_root, fs.rel, fs.conv_cache_key, rep_delta, run.dr, run.dr_rag, run.dr_ir,
+            content_hash=fs.conv_cache_content_hash, pipeline_sig=fs.conv_cache_sig_for_rel, source_ext=fs.ext)
 
 
 def _conv_cache_any_hit(run: build_run._BuildRun, rp: Path, rel: str, *, retire_stale: bool = False):
@@ -56,11 +75,13 @@ def _conv_cache_any_hit(run: build_run._BuildRun, rp: Path, rel: str, *, retire_
     sig = conv_cache._conv_cache_pipeline_sig_for(rp, run.conv_cache_pipeline_sig)
     source_ext = rp.suffix.lower()
     if primary is not None:
-        meta = json_io.read_json(conv_cache._conv_cache_slot(run.conv_cache_root, rel)[0], default=None)
+        shared = _is_shared_hit(run, primary[1])
+        root = run.conv_cache_shared_root if shared else run.conv_cache_root
+        meta = json_io.read_json(conv_cache._conv_cache_slot(root, rel)[0], default=None)
         content_hash = meta.get("content_hash") if isinstance(meta, dict) else None
         if not isinstance(content_hash, str):
             content_hash = _content_hash(run, rp, rel)
-        if isinstance(content_hash, str):
+        if isinstance(content_hash, str) and not shared:
             conv_cache._conv_cache_register_content(
                 run.conv_cache_root, rel, content_hash, sig, source_ext,
                 force_index=run.conv_cache_index_rebuild)

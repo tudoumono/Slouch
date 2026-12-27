@@ -16,13 +16,16 @@ def test_read_only_temporary_sample(fake, fault):
     results["doc_outline"] = {"body": {"doc_id": "sample.md", "headings": [
         {"title": "別の見出し" if fault == "heading" else "発送の手順"}]}}
     results["read_doc"] = {"body": {"doc_id": "sample.md", "text": "別の本文" if fault == "body" else "出荷日の翌日に通知します。"}}
+    results["file_head"] = {"body": {"text": "# 発送の手順"}}
+    results["ripgrep_search"] = {"body": {"hits": [{"doc_id": "sample.md"}]}}
     if fault == "hang":
         fake.cfg["mode"] = "hang"
     row, = ops_checks.checked_rows("mcp", rows, False, "admin", {}, {})
     assert row["status"] == ("ng" if fault else "ok")
     assert fake.opened[0].closed
     assert not Path(fake.cfg["env"]["SHERPA_MCP_WORLD_ROOT"]).exists()
-    assert fake.calls() == ([] if fault == "hang" else ["list_docs"] if fault == "list" else ["list_docs", "doc_outline", "read_doc"])
+    assert fake.calls() == ([] if fault == "hang" else ["list_docs"] if fault == "list" else [
+        "list_docs", "doc_outline", "read_doc", "file_head", "folder_tree", "ripgrep_search"])
 
 
 @pytest.mark.parametrize("flag", ["walk_incomplete", "truncated"])

@@ -7,9 +7,12 @@
 """
 from __future__ import annotations
 
+import errno
 import http.client
 import json
 import math
+import socket
+import ssl
 import urllib.error
 import urllib.request
 from array import array
@@ -22,6 +25,7 @@ from . import embed_request, embed_vectors, llm, llm_hosts
 
 _TIMEOUT = 60
 _MAX_RESPONSE_BYTES = 64 * 1024 * 1024
+_UNREACHABLE_ERRNOS = frozenset({errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTDOWN, errno.EHOSTUNREACH})
 
 FailureKind = Literal["http", "redirect", "timeout", "transport", "too_large", "format", "model",
                       "count", "index", "dimension", "value"]
@@ -33,10 +37,11 @@ class InfinityError(RuntimeError):
     model＝応答したモデルが指定と違う・確認できない／count＝件数／index＝番号の重複・範囲外／dimension＝次元／value＝有限でない値・全部 0 など
     """
 
-    def __init__(self, kind: FailureKind, message: str, status: int | None = None):
+    def __init__(self, kind: FailureKind, message: str, status: int | None = None, *, recoverable: bool = True):
         super().__init__(message)
         self.kind = kind
         self.status = status
+        self.recoverable = recoverable  # transport だけで使う。待てば直りうる通信の失敗か
 
 
 @dataclass(frozen=True)
@@ -67,24 +72,27 @@ def list_models(endpoint: Endpoint, *, allowed_urls: Collection[str], timeout: f
 
 
 def embed(endpoint: Endpoint, model: str, texts: list[str], *, allowed_urls: Collection[str],
-          dimension: int | None = None, timeout: float = _TIMEOUT) -> list[array]:
+          dimension: int | None = None, requested_dim: int | None = None, timeout: float = _TIMEOUT) -> list[array]:
     """`texts` と同じ順の float32 ベクトル。`dimension` を省くと先頭の長さを基準に全件の一致を確かめる（次元の実測用）。"""
     _require_texts(model, texts)
     if dimension is not None and (isinstance(dimension, bool) or not isinstance(dimension, int) or dimension <= 0):
         raise ValueError("次元は 1 以上の整数で指定してください")
-    items = _items(_call(endpoint, "/embeddings", {"model": model, "input": texts}, allowed_urls, timeout), "data")
+    body, raw_dim = embed_vectors.local_request(model, texts, requested_dim)
+    items = _items(_call(endpoint, "/embeddings", body, allowed_urls, timeout), "data")
     ordered = _by_index(items, len(texts))
     vectors = []
     for item in ordered:
         raw = item.get("embedding")
         if not isinstance(raw, list):
             raise InfinityError("format", "埋め込みの応答にベクトルがありません")
-        dimension = len(raw) if dimension is None else dimension
-        if not raw or len(raw) != dimension:
-            raise InfinityError("dimension", f"埋め込みの次元が一致しません（期待 {dimension}・応答 {len(raw)}）")
-        # float32 に縮めた後にも確かめる（縮めると無限大や全部 0 になる値がある）
-        vector = embed_vectors.to_vector(raw) if embed_vectors.is_valid_vector(raw, dimension) else None
-        if vector is None or not embed_vectors.is_valid_vector(vector, dimension):
+        if raw_dim is None:
+            raw_dim = len(raw) if dimension is None else dimension
+        if not raw or len(raw) != raw_dim:
+            raise InfinityError("dimension", f"埋め込みの次元が一致しません（期待 {raw_dim}・応答 {len(raw)}）")
+        if dimension is not None and requested_dim is not None and dimension != requested_dim:
+            raise InfinityError("dimension", "指定した次元が検証対象の次元と一致しません")
+        vector = embed_vectors.local_vector(raw, raw_dim, requested_dim)
+        if vector is None:
             raise InfinityError("value", "埋め込みに使えない値が含まれています")
         vectors.append(vector)
     return vectors
@@ -162,7 +170,8 @@ def _call(endpoint: Endpoint, path: str, body: dict | None, allowed_urls: Collec
     except (OSError, http.client.HTTPException, UnicodeError) as exc:
         if embed_request.is_timeout(exc):
             raise InfinityError("timeout", "接続先の応答が時間内に返りませんでした") from None
-        raise InfinityError("transport", f"接続先と通信できませんでした（{type(exc).__name__}）") from None
+        raise InfinityError("transport", f"接続先と通信できませんでした（{type(exc).__name__}）",
+                            recoverable=_is_recoverable(exc)) from None
     if len(raw) > _MAX_RESPONSE_BYTES:
         raise InfinityError("too_large", "接続先の応答が大きすぎます")
     try:
@@ -172,6 +181,16 @@ def _call(endpoint: Endpoint, path: str, body: dict | None, allowed_urls: Collec
     if body is not None:
         _require_model(payload, body["model"])
     return payload
+
+
+def _is_recoverable(exc: Exception) -> bool:
+    """待てば直りうる通信の失敗か。証明書の検証・手元の空き不足・原因の分からないものは含めない。
+    名前解決の失敗は、接続先のコンテナが止まっている間にも起きるので含める。
+    """
+    cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    if isinstance(cause, (ConnectionError, socket.gaierror, ssl.SSLEOFError, http.client.IncompleteRead)):
+        return True
+    return isinstance(cause, OSError) and cause.errno in _UNREACHABLE_ERRNOS
 
 
 def _require_model(payload: object, model: str) -> None:

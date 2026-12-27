@@ -125,6 +125,8 @@ def _start_run(wd: Path, dr: Path, dr_rag: Path, dr_ir: Path, *, world: str | No
     run.candidate = base.OFFICE_EXT | base.RASTER_EVIDENCE_EXT | run.conv
     run.legacy_cache = cache.cache_root_for(run.dr)     # 旧→新変換のキャッシュ（md/ の兄弟・再ビルドをまたいで残す）
     run.conv_cache_root = conv_cache._conv_cache_root_for(run.dr)           # per-file 変換結果キャッシュ（md/ の兄弟）
+    if only is None:   # 選んだ資料の作り直し（再変換）は必ず変換するので、もう一方の結果も使わない
+        run.conv_cache_shared_root = conv_cache._conv_cache_shared_root(world, run.conv_cache_root)
     run.conv_cache_index_rebuild = not (run.conv_cache_root / conv_cache._CONV_CACHE_CONTENT_INDEX).is_file()
     run.conv_cache_pipeline_sig = conv_cache._current_conv_cache_pipeline_sig()
     return run
@@ -160,9 +162,13 @@ def _plan_prefetch(run: build_run._BuildRun, stack: contextlib.ExitStack) -> Non
     """重い計算の先読みと、旧形式の先変換を始める（始めたものは `stack` で閉じる）。"""
     from .. import md_prefetch
     from ..arms.legacy_convert import settings
-    plan_step = substage.begin("prefetch_plan", "先読みの計画を立てています") if run.only is None else None
     workers = md_prefetch.worker_count()
-    if workers > 1 and run.candidate_total > 1:
+    parallel = workers > 1 and run.candidate_total > 1
+    legacy = settings.legacy_backend_name() == "libreoffice"
+    if parallel or (legacy and run.candidate_total):
+        build_file._check_derived_space(run)
+    plan_step = substage.begin("prefetch_plan", "先読みの計画を立てています") if run.only is None else None
+    if parallel:
         jobs = plan._prefetch_jobs(run.targets, candidate=run.candidate, conv=run.conv, enabled=run.enabled,
                                    cache_hit=lambda rp, rel: build_cache._conv_cache_hit_only(run, rp, rel),
                                    content_key=lambda rp, rel: build_cache._content_hash(run, rp, rel),
@@ -178,7 +184,7 @@ def _plan_prefetch(run: build_run._BuildRun, stack: contextlib.ExitStack) -> Non
                 base._log.warning("MD化の先読みを始められませんでした（直列で処理します）", exc_info=True)
                 run.prefetch = None
 
-    if settings.legacy_backend_name() == "libreoffice":
+    if legacy:
         from ..arms import legacy_prefetch as _legacy_prefetch
         run.legacy_prefetch = _legacy_prefetch.start(
             plan._legacy_prefetch_items(run.targets, candidate=run.candidate, conv=run.conv,

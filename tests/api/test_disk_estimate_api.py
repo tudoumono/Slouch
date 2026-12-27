@@ -33,6 +33,8 @@ def _boundaries(monkeypatch):
     monkeypatch.setattr(de, "place_filesystems",
                         lambda wid: {p: de.Fs(("dev", 1), 500 * GIB, 600 * GIB) for p in de.PLACES})
     monkeypatch.setattr(indices, "store_bytes", lambda wid: 2 * GIB)
+    monkeypatch.setattr(indices, "_concrete_indices", lambda wid: ["synthetic"])
+    monkeypatch.setattr(indices, "_store_bytes", lambda names: 2 * GIB)
 
 
 def _poll(client, body, timeout=10.0):
@@ -80,6 +82,11 @@ def test_registered_folder_is_estimated_as_an_update_without_recounting_what_is_
     st = (root / "a.xlsx").stat()
     manifest = {"a.xlsx": [st.st_mtime_ns, st.st_ctime_ns, st.st_size]}     # a.xlsx は取り込み済み、残りは追加
     monkeypatch.setattr(store, "get_world", lambda wid: {"world_id": wid, "root_path": str(root), "last_manifest": manifest})
+    # この試験は変換方式が同じ場合を扱う。索引の情報が得られない場合は全件再生成を見込む。
+    from sherpa.es import freshness, indices
+    from sherpa.ingest.derived import sigs
+    meta = {"arms_sig": freshness._arms_config_sig(), "human_md_sig": sigs._current_human_md_sig()}
+    monkeypatch.setattr(indices, "_index_meta_read", lambda *a, **kw: (meta, False))
     d = _poll(client, {"world_id": "w1"})
     assert d["mode"] == "update" and d["files"] == 3 and d["changed_files"] == 2
     assert d["needs"]["es"] >= 2 * GIB                                        # 作り直し中の新旧 2 世代
@@ -137,3 +144,46 @@ def test_joined_request_does_not_log_a_second_start(client, monkeypatch, tmp_pat
     with caplog.at_level(logging.INFO, logger="sherpa"):
         assert client.post("/worlds/w1/refresh").status_code == 202
     assert not [r for r in caplog.records if "disk_estimate: 取り込み開始" in r.getMessage()]
+
+
+def test_deferred_registration_shares_scan_and_keeps_existing_vectors(client, monkeypatch, tmp_path):
+    from sherpa import embeddings, store
+    from sherpa.es import embed_cache
+
+    monkeypatch.delenv("SHERPA_DISABLE_EMBED")
+    monkeypatch.setenv("SHERPA_DERIVED_DIR", str(tmp_path / "derived"))
+    monkeypatch.setattr(store, "world_by_root", lambda root: None)
+    monkeypatch.setattr(store, "list_worlds_db", list)
+    monkeypatch.setattr(store, "_read_system_settings_fresh", dict)
+    monkeypatch.setattr(store, "get_system_settings", dict)
+    monkeypatch.setattr(embeddings, "cfg", lambda: {"dim": 4096})
+    body = {"path": str(_tree(tmp_path)), "label": "sample"}
+    full = _poll(client, body)
+    body["defer_embedding"] = True
+    deferred = _poll(client, body)
+    assert deferred["needs"]["embed"] == 0 < full["needs"]["embed"]
+    assert 0 < deferred["es_settled_bytes"] < full["es_settled_bytes"]
+    assert deferred["needs"]["derived"] == full["needs"]["derived"]
+    assert deferred["lines"][0]["need_bytes"] < full["lines"][0]["need_bytes"]
+    assert len(de._JOBS) == 1
+    cache = embed_cache._embed_cache_db_path("sample")
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.touch()
+    assert _poll(client, body)["needs"] == deferred["needs"]                  # 空のファイルだけでは保存済みとみなさない
+    embed_cache._embed_cache_connect("sample", create=True).close()
+    assert cache.stat().st_size > 0 and embed_cache._has_vectors("sample") is False
+    assert _poll(client, body)["needs"] == deferred["needs"]                  # 表だけの DB も同じ
+    embed_cache._embed_cache_write_batch("sample", {"synthetic": [1.0] + [0.0] * 4095})
+    assert embed_cache._has_vectors("sample") is True                         # 読めない DB も全量になるため、行があることを先に確かめる
+    assert _poll(client, body)["needs"] == full["needs"]
+    assert len(de._JOBS) == 1
+
+
+def test_deferred_infinity_estimates_without_vectors(client, monkeypatch, tmp_path):
+    from sherpa import store
+    monkeypatch.delenv("SHERPA_DISABLE_EMBED")
+    monkeypatch.setattr(store, "world_by_root", lambda root: None)
+    monkeypatch.setattr(store, "get_system_settings",
+                        lambda: {"ai_assignments": {"embed": {"model": "sample"}}})
+    result = _poll(client, {"path": str(_tree(tmp_path)), "defer_embedding": True})
+    assert result["needs"]["embed"] == 0 < result["needs"]["es"]

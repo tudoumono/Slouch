@@ -172,4 +172,9 @@ INGEST_SCHEMA = [
         degraded TEXT,
         PRIMARY KEY (kb_id, world, rel)
     )""",
+    # 復旧の予算と状態（`sherpa/recovery_store.py`）。空の state は「未登録」と区別できないため入れさせない。
+    """CREATE TABLE IF NOT EXISTS recovery_jobs (
+        job TEXT PRIMARY KEY,
+        state JSONB NOT NULL CHECK (jsonb_typeof(state) = 'object' AND state <> '{}'::jsonb)
+    )""",
 ]

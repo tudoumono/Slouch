@@ -11,6 +11,8 @@ from fastapi import HTTPException
 RANGES = {
     "embed_request_timeout_s": ("effective_embed_request_timeout", "EMBED_TIMEOUT_DEFAULT", "EMBED_TIMEOUT_MIN", "EMBED_TIMEOUT_MAX"),
     "embed_batch_size": ("effective_embed_batch_size", "EMBED_BATCH_DEFAULT", "EMBED_BATCH_MIN", "EMBED_BATCH_MAX"),
+    "embed_table_max_rows": ("effective_embed_table_max_rows", "EMBED_TABLE_MAX_ROWS_DEFAULT",
+                             "EMBED_TABLE_MAX_ROWS_MIN", "EMBED_TABLE_MAX_ROWS_MAX"),
 }
 
 
@@ -35,7 +37,7 @@ def dim_view(sysset: dict) -> dict:
 
 
 def view(sysset: dict) -> dict:
-    """設定画面の埋め込み 5 項目（`embed_provider`・`embed_parallel`・`embed_dim`・`embed_request_timeout_s`・`embed_batch_size`）。"""
+    """設定画面の埋め込みの項目。"""
     from sherpa import embeddings, keys, model_catalog
     from sherpa.es import search
     out = {
@@ -59,6 +61,8 @@ def view(sysset: dict) -> dict:
             "default": embeddings.EMBED_PARALLEL_DEFAULT,
         },
         "embed_dim": dim_view(sysset),
+        "ollama_embed_dim": sysset.get("ollama_embed_dim"),
+        "infinity_embed_dim": sysset.get("infinity_embed_dim"),
     }
     for key, (fn, default, low, high) in RANGES.items():
         out[key] = {"configured": sysset.get(key), "effective": getattr(embeddings, fn)(sysset),
@@ -79,11 +83,10 @@ def _validate_provider(value):
     return v
 
 
-def _validate_dim(value):
-    """`embed_dim` の検証。None は未設定（1536）。64〜4096 以外は 422。"""
+def _validate_dim(value, key="embed_dim"):
     from sherpa import embeddings
     if value is not None and not embeddings.EMBED_DIM_MIN <= value <= embeddings.EMBED_DIM_MAX:
-        raise HTTPException(422, f"embed_dim は {embeddings.EMBED_DIM_MIN}〜{embeddings.EMBED_DIM_MAX} の整数で指定してください")
+        raise HTTPException(422, f"{key} は {embeddings.EMBED_DIM_MIN}〜{embeddings.EMBED_DIM_MAX} の整数で指定してください")
     return value
 
 
@@ -98,8 +101,9 @@ def validated_updates(provided: dict) -> dict:
         out["ollama_embed_url"] = settings_check._validate_central_ollama_url(provided["ollama_embed_url"], "ollama_embed_url")
     if "embed_parallel" in provided:
         out["embed_parallel"] = provided["embed_parallel"]
-    if "embed_dim" in provided:
-        out["embed_dim"] = _validate_dim(provided["embed_dim"])
+    for key in ("embed_dim", "ollama_embed_dim", "infinity_embed_dim"):
+        if key in provided:
+            out[key] = _validate_dim(provided[key], key)
     for key, (_fn, _default, low, high) in RANGES.items():
         if key in provided:
             v = provided[key]

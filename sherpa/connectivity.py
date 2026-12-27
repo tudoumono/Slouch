@@ -210,7 +210,7 @@ def _check_embed(ctx: _Ctx, paid: bool) -> dict:
         connectivity_roundtrip.embed_response(vecs, failure)
         if not vecs or not hasattr(vecs[0], "__len__") or not len(vecs[0]):
             raise _Ng("次元を測れなかった: " + _embed_failure_reason(failure, None, timeout_s), route=route, host=host)
-        embeddings.remember_ollama_dim(ec["url"], ec["model"], len(vecs[0]))
+        embeddings.remember_ollama_dim(ec["url"], ec["model"], len(vecs[0]), requested_dim=ec.get("requested_dim"))
         note += f"（応答 {len(vecs[0])}次元）"
         return {"route": route, "host": host, "note": note, "paid": False}
     vecs, failure = embeddings.embed_with_failure(["接続の確認"], ec, deadline_s=deadline_s)

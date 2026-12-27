@@ -286,7 +286,9 @@
    "parent",
    {
     "size": 5000,
-    "_source": [
+    "_source": false,
+    "stored_fields": "_none_",
+    "docvalue_fields": [
      "chunk_id"
     ],
     "query": {
@@ -337,7 +339,9 @@
    "parent",
    {
     "size": 5000,
-    "_source": [
+    "_source": false,
+    "stored_fields": "_none_",
+    "docvalue_fields": [
      "chunk_id"
     ],
     "query": {
@@ -388,7 +392,9 @@
    "parent",
    {
     "size": 5000,
-    "_source": [
+    "_source": false,
+    "stored_fields": "_none_",
+    "docvalue_fields": [
      "chunk_id"
     ],
     "query": {
@@ -518,7 +524,9 @@
    "parent",
    {
     "size": 5000,
-    "_source": [
+    "_source": false,
+    "stored_fields": "_none_",
+    "docvalue_fields": [
      "chunk_id"
     ],
     "query": {
@@ -569,7 +577,9 @@
    "parent",
    {
     "size": 5000,
-    "_source": [
+    "_source": false,
+    "stored_fields": "_none_",
+    "docvalue_fields": [
      "chunk_id"
     ],
     "query": {
@@ -620,7 +630,9 @@
    "parent",
    {
     "size": 5000,
-    "_source": [
+    "_source": false,
+    "stored_fields": "_none_",
+    "docvalue_fields": [
      "chunk_id"
     ],
     "query": {

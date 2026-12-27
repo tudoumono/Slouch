@@ -16,6 +16,7 @@ from sherpa.es import base, build, indices
 from sherpa.es import partial as es_partial
 from sherpa.store import es_marks
 from tests._replace_row import offline_row
+from _embed_es import OcrScan, fresh_failures
 from _es_doc_fake import DocEs
 
 WORLD = "esp"
@@ -128,12 +129,29 @@ def seed_world(w: World, n_text: int = 12, n_office: int = 8) -> None:
     w.source("src/sample.cbl")
 
 
+def _with_ocr_scan(es: DocEs):
+    """`es` の要求の入口に、公開中の索引の OCR の断片だけを読む走査への応答を足す。"""
+    scan, req = OcrScan(), es.req
+
+    def rows_of(name: str) -> list | None:
+        live = es.aliases.get(es.alias)
+        targets = [live] if isinstance(live, str) else list(live or ())
+        return list(es.chunks().items()) if targets and name in (es.alias, *targets) else None
+
+    def http(method, path, body=None, *args, **kw):
+        scanned = scan.answer(method, path, body, rows_of)
+        return req(method, path, body, *args, **kw) if scanned is None else scanned
+
+    return http
+
+
 class Harness:
     """外部境界を差し替え、同じ資料フォルダを部分更新と全体の作り直しの両方で ES へ入れる。"""
 
     def __init__(self, monkeypatch, tmp_path: Path):
         self.mp = monkeypatch
         self.world = World(tmp_path)
+        fresh_failures(monkeypatch)
         monkeypatch.setenv("SHERPA_DERIVED_DIR", str(tmp_path / "derived"))
         monkeypatch.setenv("SHERPA_OBSERVATION_DIR", str(tmp_path / "observations"))
         monkeypatch.setenv("SHERPA_USE_FIXTURES", "1")
@@ -150,7 +168,7 @@ class Harness:
         self.marks = MarkStore()
 
     def use(self, es: DocEs, marks: MarkStore) -> None:
-        self.mp.setattr(base, "_http", es.req)
+        self.mp.setattr(base, "_http", _with_ocr_scan(es))
         for name in ("read", "write_all", "write_changed", "note_failure"):
             self.mp.setattr(es_marks, name, getattr(marks, name))
 

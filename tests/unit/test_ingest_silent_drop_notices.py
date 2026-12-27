@@ -13,7 +13,7 @@ import urllib.error
 import pytest
 
 from _run_status_view import flag_counts, status_view
-from sherpa import corpus_docs, doc_text, embeddings, es_publish, graph_coverage, store, worlds; from sherpa.es import base as es_base, embed_keep, indices, build
+from sherpa import corpus_docs, doc_text, embed_request, embeddings, es_publish, graph_coverage, store, worlds; from sherpa.es import base as es_base, embed_fill, embed_keep, indices, build
 from sherpa.ingest import text_kind, world_graph; from sherpa.ingest.derived import convert
 from sherpa.ingest.arms import ArmResult, vision_arm
 from sherpa.routers.world_admin import run_summary
@@ -207,33 +207,68 @@ def test_es_japanese_analyzer_missing_stops_instead_of_switching_to_standard(mon
     assert res["error"] == "analyzer_unavailable" and res["indexed"] == 0 and "analyzer_fallback" not in res
 
 
-def test_es_degraded_docs_and_bm25_only_are_recorded_without_extra_embedding_calls(monkeypatch, tmp_path):
-    """本文を読めず外した文書・埋め込み失敗の BM25 のみ降格は結果に残る。通知のために埋め込みを呼び直さない。"""
-    from sherpa.ingest.runs import es_step
-    docs = [{"name": "ok.md", "md_path": None, "top_scope": "t", "branch": "office"},
-            {"name": "gone.md", "md_path": None, "top_scope": "t", "branch": "office"}]
-    _es_env(monkeypatch, tmp_path, docs, lambda w, d: None if d["name"] == "gone.md" else "本文")
-    monkeypatch.setattr(indices, "ensure_index", lambda w, dim=None, emeta=None: True)
+def _embed_env(monkeypatch, tmp_path, texts, embed):
+    """`texts`（文書名 → 本文。None は読めない文書）を索引する環境。`(埋め込みへ渡した件数の列, 作った索引の列)` を返す。"""
+    docs = [{"name": name, "md_path": None, "top_scope": "t", "branch": "office"} for name in texts]
+    _es_env(monkeypatch, tmp_path, docs, lambda w, d: texts[d["name"]])
+    for name in ("_embed_failed_at", "_destination_failed_at", "_isolated_at", "_isolated_run"):
+        monkeypatch.setattr(embed_fill, name, {})   # 失敗・隔離の記録はプロセスで共有されるので、ほかの試験へ漏らさない
+    embed_calls, created = [], []
+
+    def ensure_index(w, dim=None, emeta=None):
+        created.append(w)
+        return True
+
+    def counted_embed(batch, ec, **kw):
+        embed_calls.append(len(batch))
+        return embed(batch)
+
+    monkeypatch.setattr(indices, "ensure_index", ensure_index)
     monkeypatch.setattr(embeddings, "cfg",
                         lambda settings=None, **kw: {"provider": "p", "model": "m", "dim": 3})
     monkeypatch.setattr(embeddings, "cloud_selected_but_unavailable", lambda *a, **k: False)
-    embed_calls = []
+    monkeypatch.setattr(embeddings, "embed", counted_embed)
+    return embed_calls, created
 
-    def failing_embed(texts, ec, **kw):
-        embed_calls.append(len(texts))
-        return None
 
-    monkeypatch.setattr(embeddings, "embed", failing_embed)
+@pytest.mark.parametrize("unfilled", [None, embed_request.MISSED], ids=["no_result", "missed"])
+def test_es_unexplained_embedding_failure_stops_before_creating_an_index(monkeypatch, tmp_path, unfilled):
+    """原因の分からない未充填は、BM25 のみへ降格せず、索引を作る前に止める。止めるときも埋め込みを呼び直さない。"""
+    def embed(batch):
+        return None if unfilled is None else [unfilled if "本文" in t else [1.0, 0.0, 0.0] for t in batch]
+
+    embed_calls, created = _embed_env(monkeypatch, tmp_path, {"ok.md": "本文", "gone.md": None}, embed)
     res = build.index_world("w", row=offline_row("w"))
 
+    assert res["error"] == "embedding_incomplete" and res["embed_failed"] == 1
+    assert res["indexed"] == 0 and res["chunks"] == 0 and created == []
+    assert "embed_degraded" not in res and "vectors_missing" not in res
+    assert embed_calls == [1 + len(embed_keep.REF_TEXTS)]
+
+
+def test_es_degraded_docs_and_bm25_only_are_recorded_without_extra_embedding_calls(monkeypatch, tmp_path):
+    """本文を読めず外した文書と、その入力だけが拒まれて BM25 のみにしたチャンクは結果に残る。通知のために埋め込みを呼び直さない。"""
+    from sherpa.ingest.runs import es_step
+
+    def embed(batch):
+        return [embed_request.ISOLATED if "拒否対象" in t else [1.0, 0.0, 0.0] for t in batch]
+
+    # 取れた文書を 1 件混ぜる（1 件も取れないと、個別の入力のせいではなく広範な拒否として止まる）
+    embed_calls, created = _embed_env(
+        monkeypatch, tmp_path, {"ok.md": "本文", "refused.md": "拒否対象", "gone.md": None}, embed)
+    res = build.index_world("w", row=offline_row("w"))
+
+    assert "error" not in res and res["indexed"] == 2 and res["chunks"] == 2 and created == ["w"]
     assert res["rag_degraded_by_reason"] == {"text_read_failed": 1}
-    assert res["embed_degraded"] is True and res["vectors"] is False
-    assert embed_calls == [1 + len(embed_keep.REF_TEXTS)]   # 索引に入る 1 チャンク（と宛先の確かめの文）の 1 回だけ（通知で増えない）
+    assert res["vectors"] is True and res["vectors_missing"] == 1 and res["embed_partial_failure"] is True
+    assert "embed_degraded" not in res
+    assert embed_calls == [2 + len(embed_keep.REF_TEXTS)]   # 索引に入る 2 チャンク（と宛先の確かめの文）の 1 回だけ（通知で増えない）
     summary = es_step._es_summary(res)
-    assert summary["rag_degraded_by_reason"] == {"text_read_failed": 1} and summary["embed_degraded"] is True
+    assert summary["rag_degraded_by_reason"] == {"text_read_failed": 1} and summary["vectors_missing"] == 1
     _stub_runs(monkeypatch, es_snapshot=summary)
     codes = {n["code"]: n["count"] for n in run_summary._ingest_summary("w", _row())["ingest_notices"]}
-    assert codes == {"es_text_read_failed": 1, "es_embed_failed_bm25_only": 1}
+    assert codes["es_text_read_failed"] == 1 and codes["es_vectors_missing"] == 1
+    assert "es_embed_failed_bm25_only" not in codes
     _stub_runs(monkeypatch, es_snapshot={"available": True, "error": None, "rag_degraded_by_reason": {"empty_text": 2}})
     assert {"code": "es_empty_text", "count": 2} in run_summary._ingest_summary("w", _row())["ingest_notices"]
 

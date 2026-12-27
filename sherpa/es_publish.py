@@ -7,10 +7,14 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import time
 import urllib.error
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 
-from . import embeddings
+from . import embedding_choice, embeddings
 from .es import base, indices
 from .store import replace_rows
 from .store.replace_rows import ReplaceRow
@@ -82,17 +86,64 @@ def update_embed_target(ec: dict | None, meta: dict) -> tuple[dict | None, str |
 def resolve_embed_target(world: str, settings: dict, system_settings: dict | None) -> tuple[dict | None, bool, bool]:
     """取り込みの開始時に埋め込みの接続先を決めて embed ログへ 1 行残す。返値 `(ec, abort, keep_cache)`。
     `ec` は次元が確定した接続先（無ければ None＝BM25 のみ）。`abort` は何も作る前に取り込みを中止すべきとき:
-    Ollama でない設定が成立しない、または接続先は Ollama に決まったが次元を測れず、ベクトルのある既存索引がある（読めないときも）。
+    Ollama でない設定が成立しない、または接続先は決まったが次元を測れず、ベクトルのある既存索引がある（読めないときも）、または `_resumed_target_lost`。
+    取り込みの run で Infinity の次元を測れないときは、初回でも中止する。測る送信は、同じジョブの復旧の待ちと上限に従う（`recovery_context.dimension`）。
+    中断の続きで宛先が変わったか、送ってよいと確かめられなければ、測る前に `RecoveryTargetChanged` を送出する。
     接続先が決まって次元だけ測れないとき `keep_cache` が真（埋め込みキャッシュを消さない）。中止でも続行でも、接続先を次元なし（dim=None）で残す。
     """
-    ec = embeddings.cfg(settings, system_settings=system_settings)
+    infinity_run = _infinity_run()
+    if infinity_run:
+        from .ingest import recovery_context
+
+        # `cfg` に測らせると、宛先の照合より先に、ジョブの上限の外で送ってしまう
+        ec = embeddings.cfg(settings, system_settings=system_settings, probe=False)
+        if ec is not None and ec.get("dim") is None:
+            ec = {**ec, "dim": recovery_context.dimension(world, ec)}
+    else:
+        ec = embeddings.cfg(settings, system_settings=system_settings)
     if ec is None:
         embeddings.log_target(None, world)
-        return None, embeddings.cloud_selected_but_unavailable(system_settings=system_settings), False
+        return None, (embeddings.cloud_selected_but_unavailable(system_settings=system_settings)
+                      or _resumed_target_lost(world)), False
     embeddings.log_target(ec, world)
     if ec.get("dim") is None:
-        return None, index_has_vectors(world), True
+        if infinity_run:
+            _log.warning("Infinity の次元を測れないため、本文検索だけで公開せずに取り込みを止めました: world=%s", world)
+        return None, infinity_run or index_has_vectors(world) or _resumed_target_lost(world), True
     return ec, False, False
+
+
+def _infinity_run() -> bool:
+    """取り込みの run の中で、後回しにせず Infinity で作る設定か。"""
+    from .ingest import background
+    from .publication import binding
+
+    if background.active_run_id() is None or embedding_choice.deferred():
+        return False
+    record = binding.current()
+    return bool(record) and record["settings"].get("provider") == "infinity"
+
+
+def _resumed_target_lost(world: str) -> bool:
+    """Infinity で始めた取り込みの続きなのに、今の設定では送り先か次元を決められないか（今の設定が Infinity の回は `resolve_embed_target` が止める）。
+    `recovery_context.attach` は `ec` が None だと宛先を照合しないので、ここで止めないと本文検索だけの索引が公開される。
+    宛先の控えは Infinity で始めたジョブにだけある。
+    後回しの指定と `SHERPA_DISABLE_EMBED` は、人が埋め込みを使わないと決めたものなので止めない。
+    """
+    from . import recovery_store
+    from .ingest import background, recovery_context
+
+    run_id = background.active_run_id()
+    if run_id is None or embedding_choice.deferred() or os.environ.get("SHERPA_DISABLE_EMBED"):
+        return False
+    try:
+        job = recovery_context.job_of(world, run_id)
+    except LookupError:
+        return False
+    if recovery_context._TARGET not in recovery_store.load(job):
+        return False
+    _log.warning("Infinity へ送る取り込みの途中で送り先か次元を決められないため、本文検索だけで公開せずに止めました: world=%s job=%s", world, job)
+    return True
 
 
 def discard_building(world: str) -> None:
@@ -329,26 +380,155 @@ def space_need(old_bytes: int, new_peak_bytes: float | None = None, *, copies: f
     return int(math.ceil(max(old_bytes * copies, peak + MIN_FREE_BYTES) + other_bytes))
 
 
+@dataclass
+class RebuildEstimate:
+    """今回の走査済み明細を使い、全体を構築するときだけ ES のピークを求める。"""
+    world: str
+    manifest: dict
+    dim: int | None = None
+    need: int = 0
+    cache: int = 0
+    initial: bool = False
+
+    def planned_dim(self, ec: dict | None) -> int:
+        from . import disk_estimate_dim
+
+        if self.initial and disk_estimate_dim.deferred_without_vectors(self.world):
+            return 0
+        return ec["dim"] if ec else 0
+
+    def required(self, ec: dict | None) -> int:
+        from . import disk_estimate
+
+        dim = self.planned_dim(ec)
+        if self.dim != dim:
+            needs = disk_estimate.manifest_needs(self.manifest, dim)
+            self.need = space_need(0, needs["es"])
+            needs = disk_estimate.registration_cache_needs(needs, self.world, dim)
+            self.cache = needs["embed"]
+            self.dim = dim
+        return self.need
+
+    def check_embedding(self) -> None:
+        """初回の索引と埋め込みを合算する。キャッシュのファイルサイズだけでは再利用量は分からない。"""
+        from . import disk_estimate, worlds
+        from .ingest import background
+
+        if not self.cache:
+            return
+        # 世代付きの作りかけが残っていても、公開名で読めなければ初回として扱う。
+        meta, failed = indices._index_meta_read(self.world)
+        if failed:
+            raise background.LowDiskStop(None)
+        if meta is not None:
+            return
+        cache = disk_estimate.fs_of(worlds.semantic_dir(self.world))
+        if cache.key is None:
+            raise background.LowDiskStop(None)
+        if cache.free < self.cache + MIN_FREE_BYTES:
+            raise background.LowDiskStop(cache.free)
+        free = indices._es_free_bytes()
+        if free is None or free < self.need:
+            raise background.LowDiskStop(free)
+        if min(free, cache.free) >= self.need + self.cache:
+            return
+        es = disk_estimate.local_es_filesystem()
+        if es is None:
+            raise background.LowDiskStop(None)
+        if es.key == cache.key:
+            raise background.LowDiskStop(min(free, cache.free, es.free))
+
+
+_estimate: ContextVar[RebuildEstimate | None] = ContextVar("es_rebuild_estimate", default=None)
+
+
+@contextmanager
+def watch_rebuild(estimate: RebuildEstimate):
+    token = _estimate.set(estimate)
+    try:
+        yield
+    finally:
+        _estimate.reset(token)
+
+
+def check_first_embedding(world: str) -> None:
+    estimate = _estimate.get()
+    if estimate is not None and estimate.world == world:
+        estimate.check_embedding()
+
+
+def check_rebuild_start(world: str, ec: dict | None) -> None:
+    from .ingest import background
+
+    estimate = _estimate.get()
+    if estimate is None or estimate.world != world or not estimate.manifest:
+        return
+    need = estimate.required(ec)
+    free = indices._es_free_bytes()
+    if free is None or free < need:
+        _log.warning("es_index: 原本明細から見積もった索引の空きを確保できません: world=%s need=%s free=%s", world, need, free)
+        raise background.LowDiskStop(free)
+
+
+def check_staged_volume(world: str, ec: dict | None, docs, derived, rag_exts) -> None:
+    """初回だけ、OOXML・.xls・文書テキスト（.txt／.md／.markdown）の変換後の実際の束ね方で索引と埋め込みの必要量を見直し、足りなければ止める。"""
+    estimate = _estimate.get()
+    if estimate is None or estimate.world != world or not estimate.initial or not estimate.manifest:
+        return
+    from . import disk_estimate
+    from .es import initial_volume
+    from .ingest import background, initial_space
+
+    if not any(name.lower().endswith(initial_volume.TARGET_EXTS) for name in estimate.manifest):
+        return
+
+    try:
+        dim = estimate.planned_dim(ec)
+        needs = disk_estimate.manifest_needs(estimate.manifest, dim)
+        needs = initial_volume.adjust(world, docs, derived, rag_exts, estimate.manifest, dim, needs)
+        needs = disk_estimate.registration_cache_needs(needs, world, dim)
+        # 変換などの済んだ工程は空き容量に反映済みなので、二重に数えない。
+        remaining = {key: needs[key] for key in ("es", "embed") if needs[key]}
+        initial_space.check_capacity(remaining, disk_estimate.place_filesystems(world), es_write=True)
+        # dim も揃えておかないと、required() が補正前の見積もりで上書きする。
+        estimate.need = space_need(0, needs["es"])
+        estimate.cache = needs["embed"]
+        estimate.dim = dim
+        check_rebuild_start(world, ec)
+    except background.StopRequested:
+        raise
+    except Exception as exc:
+        _log.warning("初回の変換後に容量を再確認できません: world=%s error=%s", world, type(exc).__name__)
+        raise background.LowDiskStop(None) from None
+
+
 def rebuild_space_shortfall(world: str) -> dict | None:
-    """作り直しに要る ES の空き（`space_need`）が足りないとき、足りない量を返す（古い索引には触れない）。足りていれば、または空き・大きさを取れなければ None。
+    """作り直しに要る ES の空き（`space_need`）が足りないとき、足りない量を返す（古い索引には触れない）。足りていれば None。背景実行中は容量を確認できない場合も止める。
     取り込みの実行中なら、ディスクの空きが少ないときと同じ止め方（`background.LowDiskStop`）で止める。
     """
+    from .ingest import background, substage
+    guarded = background.in_run() or background.in_followup()
     names = indices._concrete_indices(world)
-    if not names:
+    if names is None and guarded:
+        raise background.LowDiskStop(None)
+    estimate = _estimate.get()
+    required = estimate.need if estimate is not None and estimate.world == world else 0
+    if not names and not required:
         return None
-    size = indices._store_bytes(names)
+    size = indices._store_bytes(names) if names else 0
     free = indices._es_free_bytes()
     if size is None or free is None:
+        if guarded:
+            raise background.LowDiskStop(None)
         return None
-    need = space_need(size)
+    need = max(space_need(size), required)
     if free >= need:
         return None
     short = {"free_bytes": free, "need_bytes": need, "shortfall_bytes": need - free}
-    from .ingest import background, substage
     msg = (f"検索の索引を作り直す空きが足りないため取り込みを止めました（空き {free / 1024 ** 3:.1f} GB・"
            f"あと約 {(need - free) / 1024 ** 3:.1f} GB 必要）。今の検索の索引はそのまま残しています")
     _log.warning("es_index: %s: world=%s", msg, world)
-    if background.in_run() or background.in_followup():
+    if guarded:
         substage.begin("low_disk", msg, logger=logging.getLogger("sherpa.embed"))
         raise background.LowDiskStop(free)
     return short

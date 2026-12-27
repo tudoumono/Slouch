@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import contextvars
+import errno
 import json
 import logging
 import os
@@ -25,7 +26,7 @@ from pathlib import Path
 from sherpa.env_int import env_positive
 
 from . import ArmResult
-from .. import ai_observation, evidence_ir, ocr_router
+from .. import ai_observation, background, evidence_ir, ocr_router
 
 _log = logging.getLogger(__name__)
 
@@ -277,7 +278,9 @@ class VisionArm:
                     text, pages, extra_notes = self._read_pdf(p, cfg)
                 else:
                     return None
-            except Exception:  # 想定外は未対応に倒す
+            except Exception as exc:  # 想定外は未対応に倒す
+                if isinstance(exc, OSError) and exc.errno == errno.ENOSPC and background.in_run():
+                    raise
                 _log.warning("VLM 視覚読み取りに失敗しました（%s）", p, exc_info=False)
                 return None
             if not text or not text.strip():
@@ -468,6 +471,8 @@ def _to_png(image_path: Path, dst: Path, *, frame: int = 0) -> Path | None:
             page.save(dst, format="PNG")
         return dst
     except Exception as e:
+        if isinstance(e, OSError) and e.errno == errno.ENOSPC and background.in_run():
+            raise
         _log.warning("VLM: 画像を PNG にできませんでした（%s）: %s", e.__class__.__name__, image_path)
         return None
 

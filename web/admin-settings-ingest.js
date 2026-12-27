@@ -243,7 +243,7 @@ function renderIngestTab(view) {
   $('embed-dim').max = dim.max || 4096;
   $('embed-dim').disabled = dim.applies === false;
   $('embed-dim-hint').textContent = dim.applies === false
-    ? 'ローカル（Ollama）で埋め込む間は、この設定は使われません（モデルごとの値になります）。'
+    ? 'Ollama の次元数は「検索設定」の詳細で指定できます。'
     : dim.configured == null
       ? `未設定です（${dim.default} が適用されます。これまでと同じ値です）。`
       : dim.configured !== dim.effective

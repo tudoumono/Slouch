@@ -39,6 +39,7 @@ class _BuildRun:
     candidate: set = field(default_factory=set)
     legacy_cache: Path | None = None
     conv_cache_root: Path | None = None
+    conv_cache_shared_root: Path | None = None   # もう一方の検索データ（A／B）の変換結果。読むだけ
     conv_cache_index_rebuild: bool = False
     conv_cache_pipeline_sig: str | None = None
     converted: int = 0

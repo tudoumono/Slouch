@@ -9,7 +9,7 @@ from ..store.replace_rows import ReplaceRow
 from . import base, indices, doc_chunks
 
 
-ES_MAPPING_VERSION = "15"  # マッピング／チャンクメタの版。上げると次回 sync で全資料フォルダが自動 reindex する（`needs_reindex` 参照）
+ES_MAPPING_VERSION = "16"  # マッピング／チャンクメタの版。上げると次回 sync で全資料フォルダが自動 reindex する（`needs_reindex` 参照）
 # reindex のとき埋め込みはキャッシュから再利用される。
 
 
@@ -148,7 +148,7 @@ def needs_reindex(world: str, content_sig, settings: dict | None = None) -> bool
     return doc_count is not None and n != doc_count
 
 
-def version_drift(world: str, meta: dict, settings: dict | None = None, *, render_only: bool = False) -> str | None:
+def version_drift(world: str, meta: dict, settings: dict | None = None, *, render_only: bool = False, preview: bool = False) -> str | None:
     """索引の `_meta` に刻んだ版の印のうち、今と違う最初のものの名前。全部同じなら None。
     印＝ソース除外・マッピング版・チャンク粒度・アーム構成・人向け MD の版・アナライザ構成・埋め込み素性。
     `render_only` なら人向け MD の版は描き直しの版だけで比べ（`_human_md_render_sig`）、アーム構成と人向け MD の版は今の版が取れないときは unconfirmed を返す。
@@ -160,7 +160,11 @@ def version_drift(world: str, meta: dict, settings: dict | None = None, *, rende
     if meta.get("chunk_lines", doc_chunks._CHUNK_LINES_DEFAULT) != doc_chunks._CHUNK_LINES:
         return "chunk_lines"
     arms = _arms_config_sig()
-    human = _human_md_render_sig(world) if render_only else _human_md_config_sig(world)
+    if preview:  # 見積もりでは原本をもう一度走査せず、版だけを比べる。
+        from ..ingest.derived import sigs
+        human = sigs._current_human_md_sig()
+    else:
+        human = _human_md_render_sig(world) if render_only else _human_md_config_sig(world)
     if arms is None or human is None:
         return "unconfirmed"
     if meta.get("arms_sig") != arms:
@@ -169,6 +173,8 @@ def version_drift(world: str, meta: dict, settings: dict | None = None, *, rende
         return "human_md_sig"
     if meta.get("analyzer_config_sig") != _analyzer_config_sig():
         return "analyzer_config_sig"
-    if not es_publish.embed_feature_matches(embeddings.cfg(base._settings(settings)), meta):
+    current = base._settings(settings)
+    ec = embeddings.cfg(current, probe=False) if preview else embeddings.cfg(current)
+    if not es_publish.embed_feature_matches(ec, meta):
         return "embed"
     return None

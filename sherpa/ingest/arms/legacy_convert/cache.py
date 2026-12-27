@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import errno
 import os
 from pathlib import Path
 
@@ -79,11 +80,14 @@ def cache_valid(cache_path: Path, key_path: Path, want: str) -> bool:
 
 
 def store_cache(cache_path: Path, key_path: Path, data: bytes, want: str) -> bool:
-    """変換結果→鍵の順に差し替え方式で書く（鍵が見えるときは必ず対応する中身がある）。書けなければ False。"""
+    """中断時に旧い鍵で新しい結果を読まないよう、先に鍵を外す。容量不足は呼び出し元へ伝える。"""
     try:
+        key_path.unlink(missing_ok=True)
         json_io.write_bytes_atomic(cache_path, data)
         json_io.write_text_atomic(key_path, want)
-    except OSError:
+    except OSError as exc:
+        if exc.errno == errno.ENOSPC:
+            raise
         return False
     return True
 

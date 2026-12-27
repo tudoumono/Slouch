@@ -84,6 +84,7 @@ _JSON_BODY: dict[tuple[str, str], dict] = {
     ("POST", "/worlds/{wid}/rebind"): {"path": "/tmp/sherpa-auth-snapshot-probe"},
     ("POST", "/worlds/{wid}/graph-rebuild"): {"current_id": "probe"},
     ("POST", "/worlds/{wid}/source-recheck"): {"token": "test"},
+    ("POST", "/worlds/{wid}/resume-plan"): {"rows": 1, "dim": 1024, "token": "x", "confirm_cost": True},
     ("POST", "/worlds/{wid}/reconvert"): {"rel": "x"},
     ("POST", "/admin/usage/quality-runs"): {"rounds": 1, "condition": "main",
                                             "executed_from": "2026-01-01T00:00:00+09:00",

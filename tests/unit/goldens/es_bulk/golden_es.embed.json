@@ -14,16 +14,7 @@
     "branch": "office",
     "chunk_id": "rag-chunk:908677a1eac0caeafad67767",
     "doc_id": "設計/運用手順書.docx",
-    "embedding": [
-     -65,
-     0,
-     -127,
-     -43,
-     123,
-     7,
-     14,
-     -122
-    ],
+    "embedding": "bf0081d57b070e86",
     "ext": ".docx",
     "locator": {
      "grid": {
@@ -195,16 +186,7 @@
     "branch": "office",
     "chunk_id": "rag-chunk:af647b75ffdfa7f425c05b40",
     "doc_id": "設計/受注一覧.xlsx",
-    "embedding": [
-     -112,
-     127,
-     13,
-     56,
-     -96,
-     80,
-     -30,
-     -39
-    ],
+    "embedding": "907f0d38a050e2d9",
     "ext": ".xlsx",
     "identifier_values": [
      "ORD-0041",
@@ -302,16 +284,7 @@
     "branch": "office",
     "chunk_id": "rag-chunk:1eb2b8d573ef035ce4e590bb",
     "doc_id": "設計/受注一覧.xlsx",
-    "embedding": [
-     -76,
-     127,
-     83,
-     88,
-     -120,
-     92,
-     -84,
-     -81
-    ],
+    "embedding": "b47f5358885cacaf",
     "ext": ".xlsx",
     "identifier_values": [
      "ORD-0001",
@@ -681,16 +654,7 @@
     "branch": "office",
     "chunk_id": "rag-chunk:e0382dec40ca02592c63bb19",
     "doc_id": "設計/運用手順書.docx",
-    "embedding": [
-     -127,
-     115,
-     31,
-     61,
-     -105,
-     27,
-     -86,
-     -116
-    ],
+    "embedding": "81731f3d971baa8c",
     "ext": ".docx",
     "locator": {
      "object_id": "heading:2",
@@ -780,16 +744,7 @@
     "branch": "office",
     "chunk_id": "rag-chunk:7bd7c80757058ac5b3f0fe0b",
     "doc_id": "設計/受注一覧.xlsx",
-    "embedding": [
-     50,
-     -72,
-     -127,
-     14,
-     -49,
-     -102,
-     91,
-     31
-    ],
+    "embedding": "32b8810ecf9a5b1f",
     "ext": ".xlsx",
     "identifier_values": [
      "ORD-0021",
@@ -1233,16 +1188,7 @@
     "branch": "office",
     "chunk_id": "rag-chunk:980cd608a10a75529a8b9c9a",
     "doc_id": "設計/受注一覧.xlsx",
-    "embedding": [
-     28,
-     -106,
-     99,
-     -110,
-     101,
-     -51,
-     86,
-     127
-    ],
+    "embedding": "1c96639265cd567f",
     "ext": ".xlsx",
     "locator": {
      "cell_range": "A1"
@@ -1268,16 +1214,7 @@
     "branch": "office",
     "chunk_id": "rag-chunk:2edda7a99d81bff8ace5153a",
     "doc_id": "設計/運用手順書.docx",
-    "embedding": [
-     125,
-     -64,
-     -3,
-     -70,
-     22,
-     -99,
-     127,
-     83
-    ],
+    "embedding": "7dc0fdba169d7f53",
     "ext": ".docx",
     "locator": {
      "object_id": "heading:3",
@@ -2182,16 +2119,7 @@
     "branch": "office",
     "chunk_id": "rag-chunk:8e1db1156263084fe2cadc21",
     "doc_id": "設計/運用手順書.docx",
-    "embedding": [
-     78,
-     -22,
-     116,
-     66,
-     16,
-     -24,
-     -70,
-     127
-    ],
+    "embedding": "4eea744210e8ba7f",
     "ext": ".docx",
     "identifier_values": [
      "JOB-0042"
@@ -2269,16 +2197,7 @@
     "branch": "office",
     "chunk_id": "rag-chunk:c21fc70c7e8ac83005fa048a",
     "doc_id": "設計/運用手順書.docx",
-    "embedding": [
-     41,
-     -44,
-     61,
-     4,
-     10,
-     127,
-     -22,
-     96
-    ],
+    "embedding": "29d43d040a7fea60",
     "ext": ".docx",
     "locator": {
      "object_id": "heading:1",
@@ -2704,16 +2623,7 @@
    "doc": {
     "branch": "office",
     "doc_id": "メモ/短いメモ.md",
-    "embedding": [
-     -39,
-     8,
-     -12,
-     -33,
-     -37,
-     -48,
-     127,
-     110
-    ],
+    "embedding": "d908f4dfdbd07f6e",
     "ext": ".md",
     "line": 1,
     "scopes": [
@@ -2729,16 +2639,7 @@
    "doc": {
     "branch": "office",
     "doc_id": "メモ/長い手順メモ.md",
-    "embedding": [
-     123,
-     -33,
-     -7,
-     -127,
-     -27,
-     101,
-     -101,
-     -115
-    ],
+    "embedding": "7bdff981e5659b8d",
     "ext": ".md",
     "line": 1,
     "scopes": [
@@ -2754,16 +2655,7 @@
    "doc": {
     "branch": "office",
     "doc_id": "メモ/長い手順メモ.md",
-    "embedding": [
-     -44,
-     -113,
-     74,
-     -84,
-     -127,
-     -106,
-     -87,
-     61
-    ],
+    "embedding": "d48f4aac8196a93d",
     "ext": ".md",
     "line": 41,
     "scopes": [
@@ -2779,16 +2671,7 @@
    "doc": {
     "branch": "office",
     "doc_id": "メモ/長い手順メモ.md",
-    "embedding": [
-     76,
-     63,
-     -127,
-     -82,
-     -74,
-     -44,
-     70,
-     -44
-    ],
+    "embedding": "4c3f81aeb6d446d4",
     "ext": ".md",
     "line": 81,
     "scopes": [
@@ -2843,7 +2726,7 @@
       "embed_model": "golden-8",
       "embed_provider": "golden",
       "human_md_sig": "<SIG>",
-      "mapping_version": "15",
+      "mapping_version": "16",
       "quant": "byte_maxabs_v1",
       "source_excluded": true,
       "world_id": "golden_es"
@@ -2904,15 +2787,21 @@
        "type": "object"
       },
       "logical_record_id": {
+       "doc_values": false,
+       "index": false,
        "type": "keyword"
       },
       "next_chunk_id": {
+       "doc_values": false,
+       "index": false,
        "type": "keyword"
       },
       "parent_id": {
        "type": "keyword"
       },
       "previous_chunk_id": {
+       "doc_values": false,
+       "index": false,
        "type": "keyword"
       },
       "record_identity_values": {
@@ -2927,6 +2816,8 @@
        "type": "object"
       },
       "row_group_head_chunk_id": {
+       "doc_values": false,
+       "index": false,
        "type": "keyword"
       },
       "row_group_identifier_rows": {
@@ -2940,6 +2831,8 @@
        "type": "keyword"
       },
       "section_path": {
+       "doc_values": false,
+       "index": false,
        "type": "keyword"
       },
       "text": {
@@ -2960,6 +2853,7 @@
     },
     "settings": {
      "index": {
+      "codec": "best_compression",
       "merge.policy.max_merge_at_once": 4,
       "merge.policy.segments_per_tier": 4,
       "refresh_interval": "-1",
@@ -3002,7 +2896,7 @@
      "embed_provider": "golden",
      "human_md_sig": "<SIG>",
      "ingest_no": 1,
-     "mapping_version": "15",
+     "mapping_version": "16",
      "quant": "byte_maxabs_v1",
      "settings_sig": "44136fa355b3678a",
      "source_excluded": true,

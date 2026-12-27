@@ -21,10 +21,12 @@ import time
 
 from . import documents, mcp_context, mcp_guidance, research_deadline
 from . import (agentic_search, grep_tool, image_input, path_rules, proxy_bypass,
-               mcp_personal, mcp_same_call, mcp_view_record, retrieval_ledger, scope, scope_infer, scope_sel, store, tool_call_log, tool_dispatch, tool_names); from .es import base as es_base
+               mcp_personal, mcp_same_call, mcp_view_record, retrieval_ledger, scope, scope_infer, scope_sel, store, tool_call_log, tool_dispatch, tool_names)
+from .es import base as es_base
 from .ingest.world_neo4j import GraphSchemaEraError
-from .parts.read.kb_tools import base as kb_tools_base, doc_paths as kb_doc_paths
+from .parts.read.kb_tools import base as kb_tools_base, derived_view, doc_paths as kb_doc_paths
 from .mcp_context import current as _ctx
+from .mcp_reader_kinds import _KIND_TOOLS, _READER_EXTENSIONS, _reader_extensions  # noqa: F401
 from .mcp_result_clip import (_clip_tool_result, _env_int_override, _tool_budget_bytes, attach_continuation, fit_final,
                               result_budget)
 PROTOCOL_VERSION = "2025-06-18"
@@ -70,15 +72,6 @@ def _tool_defs() -> list:
         standard=_toolset() not in ("plain", mcp_personal.TOOLSET))
 
 
-# 資料の種類（拡張子）ごとの原本の読取の道具。範囲にその種類の資料が確かに無いターンでは公開しない。
-_KIND_TOOLS = {
-    (".xlsx", ".xlsm", ".xls"): ("xlsx_sheets", "xlsx_range"),
-    (".docx", ".doc"): ("docx_paragraphs",),
-    (".pptx", ".ppt"): ("pptx_slides",),
-    (".pdf",): ("pdf_pages", "pdf_bookmarks", "pdf_thumbnails", "pdf_page_image", "pdf_page_ocr"),
-}
-
-
 # 台帳に無い種類があるとき、範囲の実ファイルを確かめる時間の上限（秒）。超えたら確かめきれない＝隠さない。
 _KIND_WALK_SECONDS = 3.0
 
@@ -110,22 +103,6 @@ def _absent_kind_tools() -> set:
     if walked is None:
         return set()
     return {t for exts, tools in missing.items() if walked.isdisjoint(exts) for t in tools}
-
-
-_READER_EXTENSIONS = frozenset(ext for group in _KIND_TOOLS for ext in group)
-
-
-def _reader_extensions(names) -> set[str]:
-    """道具の選択だけに使う拡張子を集める。"""
-    found = set()
-    for name in names:
-        _, dot, suffix = str(name).rpartition(".")
-        ext = dot + suffix.lower()
-        if ext in _READER_EXTENSIONS:
-            found.add(ext)
-            if found == _READER_EXTENSIONS:
-                break
-    return found
 
 
 def _walked_extensions(world: str, sp) -> set[str] | None:
@@ -177,8 +154,10 @@ def _tool_defs_raw(with_es: bool | None = None) -> list:
         {"name": "file_head", "description": agentic_search._DESC_FILE_HEAD,
          "inputSchema": agentic_search._PARAMS_FILE_HEAD},
     ]
+    # 変換した本文は資料の層だけにある（ソース限定では引数ごと出さない）
+    defs = derived_view.without_schema(defs) if _layer() == "code" else derived_view.with_schema(defs)
     if _layer() != "code":
-        defs.append({"name": "xlsx_sheets", "description": agentic_search._DESC_XLSX_SHEETS,
+        defs.append({"name": "xlsx_sheets","description": agentic_search._DESC_XLSX_SHEETS,
                      "inputSchema": agentic_search._PARAMS_XLSX_SHEETS})
         defs.append({"name": "xlsx_range", "description": agentic_search._DESC_XLSX_RANGE,
                      "inputSchema": agentic_search._PARAMS_XLSX_RANGE})

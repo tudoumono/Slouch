@@ -1,6 +1,7 @@
 """派生物の作り直しで、1 ファイルを処理する段（入口の上限・キャッシュ・変換・失敗の知らせ・公開）。"""
 from __future__ import annotations
 
+import shutil
 import time
 from pathlib import Path
 
@@ -9,6 +10,17 @@ from .. import background
 from ..derived_swap import _proc_rss_gib
 from . import base, guards, arms_state, sigs, human_refresh, evidence_build, ocr_routes, conv_cache, plan, refresh, convert, pdf_md
 from . import build_run, build_cache, build_notices, build_evidence
+
+
+def _check_derived_space(run: build_run._BuildRun) -> None:
+    if run.only is None and background.in_run():
+        from ... import es_publish
+        try:
+            free = shutil.disk_usage(run.dr).free
+        except OSError as exc:
+            raise background.LowDiskStop(None) from exc
+        if free < es_publish.MIN_FREE_BYTES:
+            raise background.LowDiskStop(free)
 
 
 def _process_file(run: build_run._BuildRun, rp: Path, rel: str) -> None:
@@ -23,6 +35,7 @@ def _process_file(run: build_run._BuildRun, rp: Path, rel: str) -> None:
         # 秘匿名・ロックファイルは拡張子だけの `candidate` 集合では除けないため、変換ループで別途塞ぐ（派生 MD を一切作らない）
         base._log.warning("MD化をスキップします（秘匿名またはノイズのため対象外・ext=%s）", ext)
         return
+    _check_derived_space(run)
     background.note_file(rel)
     run.by[ext] += 1
     run.conv_cache_seen_rels.add(rel)        # 剪定用「今回の原本一覧」（成否問わず候補に入った rel すべて）
@@ -34,11 +47,14 @@ def _process_file(run: build_run._BuildRun, rp: Path, rel: str) -> None:
     base._log.info("MD化を開始します: %s%s", rel,
               f"（RSS {_rss0:.1f}G）" if _rss0 is not None else "")
     from ..arms import vision_arm as _vision_arm
-    _vlm_calls = _vision_arm.count_calls()   # このファイルの間の VLM の呼び出しの回数（完了行に出す）
-    _vlm_tally = _vlm_calls.__enter__()
     try:
-        _convert_file(run, fs)
+        with _vision_arm.count_calls() as _vlm_tally:
+            _convert_file(run, fs)
+    except (background.LowDiskStop, conv_cache.RestoreCleanupError):
+        raise
     except OSError as exc:
+        if base.disk_full(exc) and background.in_run():
+            raise background.LowDiskStop(None, background.DISK_SPACE_EXHAUSTED) from exc
         base._log.warning(
             "MD化中に想定外のOSErrorが発生しました（failed として継続）: %s", rp, exc_info=True)
         run.failed += 1
@@ -51,25 +67,23 @@ def _process_file(run: build_run._BuildRun, rp: Path, rel: str) -> None:
         run.failed += 1
         fs.rel_unhandled = True
         run.unhandled_failures.append({"doc": rel, "reason": f"unhandled_exception:{exc.__class__.__name__}"})
-    finally:
-        _vlm_calls.__exit__(None, None, None)   # 区間は先に閉じる（後のマニフェスト処理が例外でも、次のファイルの数に混ざらない）
-        if fs.rel_unhandled:
-            # 想定外の例外で終わった rel はマニフェスト化しない。公開中に旧い派生物があれば公開の前に付随ファイルの一覧ごと引き継ぐ
-            # （旧い本文が残り、手で「再変換」すれば作り直す）。旧い派生物が無ければマニフェスト欠落＝次の更新が要再生成として拾う
-            run.unhandled_failed += 1
-        elif not refresh._write_derived_sidecar_manifest(run.dr, run.dr_rag, run.dr_ir, rel, human_md_sig=fs.human_md_sig_for_rel):
-            # マニフェスト自体の書込失敗も unhandled_failed へ計上し、公開 Gate（build_derived）で止める（不完全な世代を「成功」と偽らない）
-            run.unhandled_failed += 1
-            run.unhandled_failures.append({"doc": rel, "reason": "manifest_write_failed"})
-        _rss1 = _proc_rss_gib()
-        _model_note = ("・画像の読み取り " + "・".join(f"{n} 回〔{k}〕" for k, n in sorted(_vlm_tally.items()))
-                       if _vlm_tally else "・モデル呼び出しなし")
-        base._log.info("MD化が%sしました: %s（%.1f秒%s%s）",
-                  "失敗" if fs.rel_unhandled else fs.done_label, rel, time.monotonic() - _t0, _model_note,
-                  f"・RSS {_rss0:.1f}G→{_rss1:.1f}G" if _rss0 is not None and _rss1 is not None else "")
-        run.processed_candidates += 1
-        if run.progress is not None:
-            run.progress(run.processed_candidates, run.candidate_total)
+    if fs.rel_unhandled:
+        # 想定外の例外で終わった rel はマニフェスト化しない。公開中に旧い派生物があれば公開の前に付随ファイルの一覧ごと引き継ぐ
+        # （旧い本文が残り、手で「再変換」すれば作り直す）。旧い派生物が無ければマニフェスト欠落＝次の更新が要再生成として拾う
+        run.unhandled_failed += 1
+    elif not refresh._write_derived_sidecar_manifest(run.dr, run.dr_rag, run.dr_ir, rel, human_md_sig=fs.human_md_sig_for_rel):
+        # マニフェスト自体の書込失敗も unhandled_failed へ計上し、公開 Gate（build_derived）で止める（不完全な世代を「成功」と偽らない）
+        run.unhandled_failed += 1
+        run.unhandled_failures.append({"doc": rel, "reason": "manifest_write_failed"})
+    _rss1 = _proc_rss_gib()
+    _model_note = ("・画像の読み取り " + "・".join(f"{n} 回〔{k}〕" for k, n in sorted(_vlm_tally.items()))
+                   if _vlm_tally else "・モデル呼び出しなし")
+    base._log.info("MD化が%sしました: %s（%.1f秒%s%s）",
+              "失敗" if fs.rel_unhandled else fs.done_label, rel, time.monotonic() - _t0, _model_note,
+              f"・RSS {_rss0:.1f}G→{_rss1:.1f}G" if _rss0 is not None and _rss1 is not None else "")
+    run.processed_candidates += 1
+    if run.progress is not None:
+        run.progress(run.processed_candidates, run.candidate_total)
 
 
 def _convert_file(run: build_run._BuildRun, fs: build_run._FileState) -> None:
@@ -184,9 +198,11 @@ def _restore_from_cache(run: build_run._BuildRun, fs: build_run._FileState) -> b
         if hit is not None:
             rep_delta, content_dir = hit
             restore_started = time.monotonic()
-            restored = conv_cache._conv_cache_restore(content_dir, rel, run.dr, run.dr_rag, run.dr_ir)
+            restored = conv_cache._conv_cache_restore(content_dir, rel, run.dr, run.dr_rag, run.dr_ir,
+                                                      own=not build_cache._is_shared_hit(run, content_dir))
             run.cache_restore_ms += (time.monotonic() - restore_started) * 1000
             if restored:
+                build_cache._keep_shared_hit(run, fs, rep_delta, content_dir)
                 build_run._conv_cache_apply_rep_delta(run, rep_delta)
                 fs.human_md_sig_for_rel = rep_delta.get("human_md_sig")
                 run.converted += 1

@@ -79,12 +79,15 @@ class SystemSettingsReq(BaseModel):
     embed_parallel: StrictInt | None = Field(default=None, ge=1, le=16)
     # OpenAI の埋め込みの次元（64〜4096）。未指定(None)・null は 1536（これまでと同じ値）。変えると全資料の埋め込みを作り直す。Ollama には効かない。
     embed_dim: StrictInt | None = None
+    ollama_embed_dim: StrictInt | None = None
+    infinity_embed_dim: StrictInt | None = None
     # 埋め込みの接続先。"auto"（回答用に選んだクラウドに従う・既定）／"ollama"（常に中央 Ollama）。null は未設定（既定 auto）へ戻す。回答側の cloud_provider とは独立。
     embed_provider: str | None = None
     # 埋め込みの 1 回の要求の待ち時間（秒・10〜600）と 1 回に送る件数の上限（1〜200）。未指定(None)・null は既定（60 秒・50 件）。型は StrictInt、範囲は `embed_tuning` が検証する。
     search_embed_timeout_s: StrictFloat | None = Field(default=None, ge=1, le=120)
     embed_request_timeout_s: StrictInt | None = None
     embed_batch_size: StrictInt | None = None
+    embed_table_max_rows: StrictInt | None = None
     # 素の Codex モード。"standard"（既定・Sherpa の検索ツールと調査台帳を使う）／"plain"（Codex が自分で資料を読む・試験用）。未指定(None)は既定 "standard"。
     # 設計: docs/design/codex.md「素の Codex モード」
     codex_mode: str | None = None

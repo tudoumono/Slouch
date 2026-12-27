@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from ... import json_io
+from .. import background
 from ..office_observation import _merge_provenance_metadata
 from . import base, build_run, evidence_build, refresh
 
@@ -128,7 +129,10 @@ def _write_rag(
             storage.write_json_atomic(run.dr_ir / (rel + ".context.json"), rendered.context, extracted_evidence)
         run.rag_generated += 1
         return markdown
-    except OSError:
+    except background.LowDiskStop:
+        raise
+    except OSError as exc:
+        base._stop_if_disk_full(exc)
         run.rag_failed += 1
         run.rag_failures.append({"doc": rel, "reason": "write_failed"})
         base._log.warning(
@@ -167,7 +171,8 @@ def _write_rag_failure_notice(run: build_run._BuildRun, rp: Path, rel: str, e: E
         run.source_failure_notices.add(rel)
         run.rag_generated += 1
         return rendered.markdown
-    except OSError:
+    except OSError as exc:
+        base._stop_if_disk_full(exc)
         run.rag_failed += 1
         run.rag_failures.append({"doc": rel, "reason": "fallback_write_failed"})
         base._log.warning(

@@ -16,7 +16,7 @@ from sherpa import source_separation, store, worlds
 from sherpa.deps import _browse_roots, _under_roots
 from sherpa.runtime_deps import _USERS_DIR
 from sherpa.grep_tool import valid_world
-from sherpa.ingest import resolve_settings, source_scan
+from sherpa.ingest import background, resolve_settings, source_scan
 from sherpa.ingest.runs import change_sync
 from sherpa.ingest.source_paths import windows_to_wsl_path
 
@@ -188,6 +188,8 @@ def register_or_rerun(path: str, *, label: str | None = None, world_id: str | No
         from .publication import updates
         result = updates.register(selected_id, lambda: worlds.register(
             selected_id, root, label=display_label, run_id=run_id, on_run_id=on_run_id))
+    except background.StopRequested:  # 登録の失敗に替えると、ワーカーが中断と記録できず、続きの登録が復旧の上限を数え直す
+        raise
     except worlds.WorldConflict as exc:
         raise WorldAdminConflictError(str(exc)) from exc
     except RuntimeError as exc:  # 取り込み失敗（fail-closed・行は残らない）

@@ -27,7 +27,7 @@ def _path_rules_without_db(monkeypatch):
     monkeypatch.setenv("SHERPA_MCP_PATH_RULES", "{}")
 
 
-_F32_013 = [42, 85, 127]   # ES へ送る値は [0.1, 0.2, 0.3] を最大の絶対値で割って 127 倍した整数
+_F32_013 = "2a557f"   # ES へ送る値は [0.1, 0.2, 0.3] を最大の絶対値で割って 127 倍した整数
 
 
 class _Bulk:

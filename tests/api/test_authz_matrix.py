@@ -19,6 +19,7 @@ POLICY: 各ルートの認可区分を機械的に列挙した表（`(METHOD, PA
 （実測: admin 37・ext_key 5・special 5・login 39 = 86）。利用者本人による自己発行/一覧/失効の
 3ルート（Cookie 認証・admin 不要）を追加し、login は42へ（86+3=89）。曖昧な発行結果の回復専用
 エンドポイントを管理者/利用者それぞれに1本ずつ追加し、admin は38・login は43へ（89+2=91）。
+以上は初期の経緯で、現在は admin 90・ext_key 13・special 7・login 45 = 155。
 
 **副作用対策（DENY_ONLY）**: 「許可側」probe（ログイン済みセッションで実際に handler の中まで
 実行させ、401/403 で無いことを確認する）は、実行しても安全なルートに限る。安全性の判定基準は
@@ -103,9 +104,9 @@ except Exception as e:  # pragma: no cover
     agentic_search = None  # type: ignore[assignment]
 
 
-# ===== POLICY 表（86 ルート・機械的初期値＋条件付き admin は 'login' へ寄せた手動補正）=====
+# ===== POLICY 表（155 ルート・機械的初期値＋条件付き admin は 'login' へ寄せた手動補正）=====
 POLICY: dict[tuple[str, str], str] = {
-    # ---- admin（_require_admin 必須・39）----
+    # ---- admin（_require_admin 必須・90。うち3件は末尾の API キー系にまとめて記載）----
     ("GET", "/admin/audit"): "admin",
     ("GET", "/admin/audit/verify"): "admin",
     ("GET", "/admin/audit/export"): "admin",
@@ -169,6 +170,7 @@ POLICY: dict[tuple[str, str], str] = {
     ("GET", "/worlds/{wid}/status"): "admin",
     ("GET", "/worlds/{wid}/folder-check"): "admin",
     ("POST", "/worlds/{wid}/recount"): "admin",
+    ("POST", "/worlds/{wid}/ocr-followup/retry"): "admin",
     ("POST", "/worlds/{wid}/file-state"): "admin",
     ("POST", "/worlds/{wid}/rebind"): "admin",
     ("POST", "/worlds/{wid}/refresh"): "admin",
@@ -177,6 +179,8 @@ POLICY: dict[tuple[str, str], str] = {
     ("POST", "/worlds/{wid}/source-recheck"): "admin",
     ("GET", "/worlds/{wid}/graph-rebuild"): "admin",
     ("POST", "/worlds/{wid}/graph-rebuild"): "admin",
+    ("GET", "/worlds/{wid}/resume-plan"): "admin",
+    ("POST", "/worlds/{wid}/resume-plan"): "admin",
     ("POST", "/worlds/{wid}/rag_regenerate_rules"): "admin",
     ("GET", "/admin/path-rules"): "admin",
     ("PUT", "/admin/path-rules"): "admin",
@@ -190,7 +194,7 @@ POLICY: dict[tuple[str, str], str] = {
     ("GET", "/ext/v1/admin/keys"): "admin",
     ("DELETE", "/ext/v1/admin/keys/{key_id}"): "admin",
     ("POST", "/ext/v1/admin/keys/recover"): "admin",
-    # ---- ext_key（X-API-Key ヘッダ必須・cookie は無関係・6）----
+    # ---- ext_key（X-API-Key ヘッダ必須・cookie は無関係・13）----
     ("POST", "/ext/v1/convert"): "ext_key",
     ("POST", "/ext/v1/search"): "ext_key",
     ("GET", "/ext/v1/capabilities"): "ext_key",
@@ -214,7 +218,7 @@ POLICY: dict[tuple[str, str], str] = {
     # ルートが存在しないため POLICY にも載せない。
     ("GET", "/docs"): "special:200",
     ("GET", "/docs/oauth2-redirect"): "special:200",
-    # ---- login（ログインのみ必須・残り・39）----
+    # ---- login（ログインのみ必須・残り・45）----
     ("GET", "/auth/me"): "login",
     ("POST", "/auth/change-password"): "login",
     ("GET", "/announcements"): "login",   # 条件付き admin（include_unpublished=true）は別テストで検証
@@ -420,7 +424,9 @@ def test_policy_covers_all_routes():
     # admin=システム状態の「実際に送って確かめる」（POST /admin/connectivity/check）1件追加で47。
     # admin=資料の優先と除外（GET/PUT /admin/path-rules・GET /admin/path-rules/files）3件追加で50。
     # admin=ファイルの状態を更新（POST /worlds/{wid}/file-state）1件・ビルドの定義の印（GET/PUT /admin/build-marks）2件・取り込み run の確認（GET /ingest/runs/mark）1件追加で54。
-    assert len(ADMIN_ROUTES) == 87
+    # admin=管理者限定の POST 1件追加で88（54〜87 の途中経過はここに記録が無い）。
+    # admin=容量不足で止まった取り込みの再開（GET/POST /worlds/{wid}/resume-plan）2件追加で90。
+    assert len(ADMIN_ROUTES) == 90
     # ext_key=旧6＋Codex ジョブ API 4本（受付・状態・結果・取消・`C-EXT-CODEXJOB-*`）で10。
     # 簡易チャットの POST /ext/v1/answer の撤去（回答は Codex のジョブへ統一）で9。
     assert len(EXT_KEY_ROUTES) == 13
@@ -433,7 +439,7 @@ def test_policy_covers_all_routes():
 
 
 def test_admin_routes_deny_for_anon_and_nonadmin_user():
-    """admin 区分: 未ログインは401・一般ユーザーは403（全38ルート・拒否側は常に安全に実 probe できる）。"""
+    """admin 区分: 未ログインは401・一般ユーザーは403（全90ルート・拒否側は常に安全に実 probe できる）。"""
     if not _try_init():
         pytest.skip("infra down")
     anon = _client()
@@ -464,7 +470,7 @@ def test_admin_routes_allow_for_admin():
 
 
 def test_login_routes_deny_for_anon():
-    """login 区分: 未ログインは401（全39ルート・拒否側は常に安全に実 probe できる）。"""
+    """login 区分: 未ログインは401（全45ルート・拒否側は常に安全に実 probe できる）。"""
     if not _try_init():
         pytest.skip("infra down")
     anon = _client()

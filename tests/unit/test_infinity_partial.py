@@ -3,10 +3,13 @@
 """
 from __future__ import annotations
 
+import contextlib
 import io
 import json
+import shutil
 import threading
 import urllib.error
+from array import array
 from types import SimpleNamespace
 
 import pytest
@@ -15,7 +18,7 @@ from test_embed_keep import _sent, _vec
 from test_infinity_ahead import HEAD, _build, _put, _wait_ahead, many  # noqa: F401
 from test_infinity_embedding import W, _defer_without_cache, env  # noqa: F401
 
-from sherpa import embeddings, metering
+from sherpa import embed_infinity, embeddings, infinity_recovery, llm, metering, recovery_store, store
 from sherpa.es import bulk, checkpoints, doc_replace, embed_cache, embed_fill, embed_keep, missing_vectors
 from sherpa.es import partial as es_partial
 from sherpa.ingest import background
@@ -23,6 +26,35 @@ from sherpa.publication import binding
 
 
 # ===== ベクトルの足し直し =====
+
+@pytest.fixture(autouse=True)
+def disk_space(monkeypatch):
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(free=1 << 39, total=1 << 40))
+
+
+@pytest.fixture(autouse=True)
+def recovery_states(monkeypatch):
+    """復旧の状態を試験ごとに手元へ置く。架空の `ingest:1` が、実際の PostgreSQL にある同じ番号のジョブの宛先と照合されたり、上書きしたりしないようにする。"""
+    saved, lock = {}, threading.Lock()
+
+    @contextlib.contextmanager
+    def locked(job):
+        with lock:
+            yield
+
+    # `infinity_recovery` は関数を名前で取り込んでいるので、保存先のモジュールと両方を差し替える。
+    for module in (recovery_store, infinity_recovery):
+        monkeypatch.setattr(module, "locked", locked)
+        monkeypatch.setattr(module, "load", lambda job: dict(saved.get(job, {})))
+        monkeypatch.setattr(module, "save", lambda job, data: saved.update({job: dict(data)}))
+    return saved
+
+
+def _record_run(monkeypatch, world: str) -> None:
+    """`bind_run(1)` に対応する取り込みの記録。回復待ちの識別子は、製品の `recovery_context.job_of` がこの行から決める。"""
+    rows = [{"id": 1, "status": "running", "extraction_snapshot": {}}]
+    monkeypatch.setattr(store, "list_ingest_runs", lambda w, limit=50: rows[:limit] if w == world else [])
+
 
 class _MissingEs:
     """足し直しが使う要求（件数・scroll・部分更新）に答え、ほかは元の偽の ES へ渡す。"""
@@ -41,6 +73,10 @@ class _MissingEs:
         return {"_scroll_id": "s", "hits": {"hits": [{"_id": i, "_source": {"text": self.rows[i]["text"]}} for i in ids]}}
 
     def req(self, method, path, body=None, **kw):
+        if path == "/_nodes/stats/fs":
+            return {"nodes": {"n": {"fs": {"total": {"available_in_bytes": 1 << 39}}}}}
+        if path.endswith("/_stats/docs,store"):
+            return {"_all": {"primaries": {"docs": {"count": len(self.rows)}, "store": {"size_in_bytes": 1 << 20}}}}
         if path.endswith("/_count"):
             return {"count": len(self.missing())}
         if "/_search?scroll=" in path:
@@ -58,8 +94,10 @@ class _MissingEs:
         if path.endswith("/_bulk"):
             lines = [json.loads(ln) for ln in body.strip().split("\n")]
             for act, doc in zip(lines[0::2], lines[1::2]):
-                self.rows[act["update"]["_id"]].update(doc["doc"])
-            return {"errors": False, "items": []}
+                payload = doc["doc"]
+                payload["embedding"] = array("b", bytes.fromhex(payload["embedding"])).tolist()
+                self.rows[act["update"]["_id"]].update(payload)
+            return {"errors": False, "items": [{"update": {"status": 200}} for _ in lines[0::2]]}
         return self._other(method, path, body, **kw)
 
 
@@ -157,6 +195,7 @@ def test_fill_never_writes_vectors_of_a_replaced_model(lacking):
 
 def test_stop_request_while_waiting_for_the_head_releases_the_scroll_and_resumes(lacking, monkeypatch):
     monkeypatch.setattr(background, "_stop_event", threading.Event())
+    _record_run(monkeypatch, W)
     collecting, collect = threading.Event(), embed_fill._Sending.collect
 
     def note(sending, metrics):
@@ -194,6 +233,7 @@ def test_stop_request_while_waiting_for_the_head_releases_the_scroll_and_resumes
 def test_stop_request_after_the_last_page_is_read_writes_nothing_more(lacking, monkeypatch, stopped_at, written):
     """最後のページ（本文22・23）はキャッシュにある。その前のページの応答待ち・書き込みの間に停止要求が来たら、次を書かずに止まる。"""
     monkeypatch.setattr(background, "_stop_event", threading.Event())
+    _record_run(monkeypatch, W)
     _put(lacking.slot, ["本文22", "本文23"], mark=False)
     collecting, collect, req = threading.Event(), embed_fill._Sending.collect, lacking.es.req
 
@@ -242,12 +282,13 @@ def small(monkeypatch, tmp_path):
     embed = embeddings.embed
     h = Harness(monkeypatch, tmp_path)
     ec = {"provider": "infinity", "url": "https://gpu.internal:7997", "model": "demo/new", "dim": 8, "parallel": 1, "batch": 5}
-    r = SimpleNamespace(h=h, ec=ec, calls=[], requests=[], rejected=(), on_request=lambda: None)
+    r = SimpleNamespace(h=h, ec=ec, calls=[], requests=[], jobs=set(), rejected=(), on_request=lambda: None)
 
     def once(texts, c, timeout=0):
         docs = [t for t in texts if t not in embed_keep.REF_TEXTS]
         r.requests.append(docs)
         if docs:
+            r.jobs.add(c.get("_recovery_job"))
             r.on_request()
         if set(docs) & set(r.rejected):
             raise urllib.error.HTTPError(c["url"], 400, "bad", {}, io.BytesIO(b"{}"))
@@ -260,9 +301,10 @@ def small(monkeypatch, tmp_path):
 
     monkeypatch.setattr(embeddings, "cfg", lambda settings=None, **kw: dict(ec))
     monkeypatch.setattr(embeddings, "embed", counted)
-    monkeypatch.setattr(embeddings, "_embed_batch_once", once)
+    # 取り込みの run の中の送信（`infinity_recovery`）は `_embed_batch_once` を通らない。どちらの経路も最後に呼ぶ所を差し替える。
+    monkeypatch.setattr(embed_infinity, "send", once)
+    monkeypatch.setattr(llm, "urlopen_no_redirect", lambda *a, **k: pytest.fail("実際の HTTP 送信に届きました"))
     monkeypatch.setattr(metering, "record", lambda *a, **k: None)
-    monkeypatch.setattr(checkpoints, "_cache_free_bytes", lambda world: None)   # 実機のディスクの空きに左右されない
     monkeypatch.setattr(es_partial, "CHANGED_DOCS_MAX", 100)
     embed_fill._embed_failed_at.clear()
     seed_world(h.world, n_text=3, n_office=2)
@@ -272,6 +314,7 @@ def small(monkeypatch, tmp_path):
     ec["parallel"] = 2
     r.calls.clear()
     r.requests.clear()
+    r.jobs.clear()
     return r
 
 
@@ -314,21 +357,34 @@ def test_rejected_documents_do_not_cost_the_others_their_vectors(small):
     _assert_same_as_rebuild(small, "sig2")
 
 
-def test_stop_request_during_a_bundle_discards_the_clone_and_resumes(small, monkeypatch):
+def test_stop_request_during_a_bundle_discards_the_clone_and_resumes(small, monkeypatch, recovery_states):
     monkeypatch.setattr(background, "_stop_event", threading.Event())
+    from test_infinity_embedding import KEY, NEW, URL, _registry
+
+    assert (small.ec["url"], small.ec["model"]) == (URL, NEW)
+    # 取り込みの run の中の送信は回復待ちの識別子を持つ。接続先の登録を読み直す所が実際の保存先へ届かないようにする。
+    system = {"ollama_allowlist": ["gpu.internal:7997"], "ai_registry": {URL: _registry("検索用")},
+              "infinity_keys": {URL: {"key": KEY, "mark": "a"}}}
+    monkeypatch.setattr(store, "_read_system_settings_fresh", lambda *a, **k: dict(system))
+    _record_run(monkeypatch, WORLD)
+    # 一時的な障害は起こさないので、復旧待ちに入ったら失敗にする。
+    monkeypatch.setattr(infinity_recovery, "_pause", lambda seconds: pytest.fail(f"復旧待ちに入りました: {recovery_states}"))
     small.on_request = background.request_stop
     es = small.h.es
     live, names, before = es.aliases[es.alias], list(es.indices), dict(es.chunks())
     background.bind_run(1)
     try:
         with pytest.raises(background.StopRequested):
-            _update(small, "sig1")
+            res, _progress = _update(small, "sig1")
+            pytest.fail(f"停止せずに戻りました: {res}・送信 {small.requests}")   # 失敗の名前が無いと、送信前の失敗と停止の取りこぼしを区別できない
         assert 0 < sum(map(len, small.requests)) <= 4   # 送信中だった 2 本まで（1 本 2 件）
         assert list(es.indices) == names and es.aliases[es.alias] == live and es.chunks() == before
         small.on_request = lambda: None
         background._stop_event.clear()
         res, _progress = _update(small, "sig1")
         assert res.get("error") is None and res["update"]["mode"] == "partial"
+        assert small.jobs == {"ingest:1"}   # 停止も再開も、復旧待ちの付いた送信の経路を通った
+        assert set(recovery_states) == {"ingest:1"}   # 宛先の照合も、同じジョブの手元の状態に対して行われた
         _assert_same_as_rebuild(small, "sig1")
     finally:
         background.unbind_run()
@@ -354,3 +410,15 @@ def test_bundles_read_one_document_at_a_time_within_the_limits(monkeypatch):
     got = [([(doc.rel, [c[0] for c in chunks]) for doc, chunks in parts], finished)
            for parts, finished in doc_replace._bundles("w", plan)]
     assert got == [([("a", ["a0", "a1"]), ("b", ["b0"])], 3), ([("d", ["d0"])], 4), ([("e", ["e0"])], 5), ([("f", ["f0"])], 6)]
+
+def test_explicit_fill_stops_before_sending_when_disk_low(lacking, monkeypatch):
+    from sherpa import embedding_choice
+
+    def low(world):
+        raise background.LowDiskStop(1)
+
+    monkeypatch.setattr(checkpoints, "_space_point", low)
+    before = list(lacking.env.sent)
+    with embedding_choice.selected("fill"), pytest.raises(background.LowDiskStop):
+        _fill(lacking)
+    assert lacking.env.sent == before

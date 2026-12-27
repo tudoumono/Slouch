@@ -96,22 +96,36 @@ def test_moved_and_deleted_documents_leave_no_chunks(monkeypatch, tmp_path):
 
 
 def test_unreadable_text_and_missing_vectors_match_the_full_rebuild(monkeypatch, tmp_path):
-    """読めない文書の扱い・粗くした件数の要約・前に取れなかったベクトルを、全体の作り直しとそろえる。"""
-    from sherpa import embeddings
+    """読めない文書の扱い・粗くした件数の要約・前に取れなかったベクトルを、全体の作り直しとそろえる。
+    送り先が使えない回は公開中の索引を変えずに止め、個別に拒まれた文だけをベクトル無しで入れる。"""
+    from sherpa import embed_request, embeddings
     from sherpa.es import embed_fill
     h = Harness(monkeypatch, tmp_path)
-    seed_world(h.world)
+    seed_world(h.world, n_text=30)
     h.update("sig0")
     real = embeddings.embed
-    monkeypatch.setattr(embeddings, "embed", lambda ts, ec, **kw: None)   # 送り先が使えない（再送を使い切った）
-    h.world.text("手順/t02.md", ["埋め込みが取れない間に書き換えた"])
+    live, before = h.es.aliases[h.es.alias], dict(h.es.chunks())
+    refused = "この文だけが拒まれる"
+    h.world.text("手順/t02.md", [refused])
+    h.world.text("手順/t03.md", ["同じ回に受け付けられた"])
     h.world.text("手順/空.md", ["   "])
+
+    monkeypatch.setattr(embeddings, "embed", lambda ts, ec, **kw: None)   # 送り先が使えない（再送を使い切った）
     down = h.update("sig1")
-    assert down.get("error") is None and down["update"]["mode"] == "partial"
-    assert down["vectors_missing"] >= 1 and down["rag_degraded_by_reason"] == {"empty_text": 1}
+    assert down["error"] == "embedding_incomplete" and down["update"]["mode"] == "partial"
+    assert h.es.aliases[h.es.alias] == live and h.es.chunks() == before
+
+    monkeypatch.setattr(embeddings, "embed", lambda ts, ec, **kw: [
+        embed_request.ISOLATED if refused in t else v for t, v in zip(ts, real(ts, ec, **kw))])
+    embed_fill._embed_failed_at.clear()
+    part = h.update("sig1")
+    assert part.get("error") is None and part["update"]["mode"] == "partial"
+    assert part["vectors_missing"] == 1 and part["rag_degraded_by_reason"] == {"empty_text": 1}
+    assert [b["doc_id"] for b in h.es.chunks().values() if b.get("vector_status") == "missing"] == ["手順/t02.md"]
+
     monkeypatch.setattr(embeddings, "embed", real)
     embed_fill._embed_failed_at.clear()
     h.world.text("手順/t04.md", ["埋め込みが戻ってから書き換えた"])
     up = h.update("sig2")
-    assert up["update"]["mode"] == "partial" and up.get("vectors_missing", 0) == 0
+    assert up["update"]["mode"] == "partial" and up["update"]["resend"] == 1 and up.get("vectors_missing", 0) == 0
     assert h.es.chunks() == h.rebuild("sig2").chunks()

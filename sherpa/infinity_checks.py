@@ -8,7 +8,7 @@ from __future__ import annotations
 import os
 import time
 
-from . import check_steps, infinity, infinity_keys, llm_hosts, model_diagnostics, store
+from . import check_steps, embed_vectors, infinity, infinity_keys, llm_hosts, model_diagnostics, store
 
 KIND = infinity_keys.KIND
 TARGET = "infinity_check_target"  # 確認する接続先とモデルを、保存しない設定の写しに添えて渡す鍵
@@ -36,7 +36,8 @@ def run(ids, settings):
     """`settings` は確認を始めたときの設定の写し。結果はこの写しの鍵で確かめたものとして記録される。"""
     target = settings[TARGET]
     mark = infinity_keys.marks(settings).get(target["connection"])
-    return [_check(use, mark, **target) for use in ids]
+    dim = requested_dimension(settings, target["connection"], target["model"])
+    return [_check(use, mark, dim, **target) for use in ids]
 
 
 def result_target(connection, model, registered_only=False):
@@ -49,7 +50,7 @@ def _registered(system, use, connection, model):
     return conn.get("kind") == KIND and any(m["name"] == model and m.get(use) for m in conn["models"])
 
 
-def _check(use, mark, connection, model, registered_only=False):
+def _check(use, mark, dim, connection, model, registered_only=False):
     """`registered_only` は登録モデルの確認（一括・個別）。登録前の下書きの確認では付けない。"""
     started = time.monotonic()
     row = {"id": use, "host": connection, "route": "直接", "paid": False,
@@ -60,6 +61,8 @@ def _check(use, mark, connection, model, registered_only=False):
             status, reason, failed = "skipped", "埋め込みを使わない設定になっている", 0
         elif (system := fresh_settings()) is None:
             status, reason, failed = "incomplete", "設定を読めなかったため、送信していません", 0
+        elif use == "embed" and dim != requested_dimension(system, connection, model):
+            status, reason, failed = "incomplete", "確認中に埋め込みの次元設定が変わったため、送信していません", 0
         elif registered_only and not _registered(system, use, connection, model):
             status, reason, failed = "incomplete", "モデルまたは用途の登録が解除されたため、送信していません", 0
         else:
@@ -67,7 +70,7 @@ def _check(use, mark, connection, model, registered_only=False):
             if infinity_keys.marks(system).get(connection) != mark:
                 status, reason, failed = "incomplete", "確認を始めた後に API キーが変更されたため、送信していません", 0
             else:
-                row["note"] = f"{model} / {_infer(use, infinity_keys.endpoint(system, connection), model)}"
+                row["note"] = f"{model} / {_infer(use, infinity_keys.endpoint(system, connection), model, system)}"
     except llm_hosts.PreflightRejected as exc:
         status, reason, failed, detail = "ng", model_diagnostics.GUIDE["local"][0], 0, str(exc)
     except infinity.InfinityError as exc:
@@ -85,9 +88,20 @@ def fresh_settings(**limits):
         return None
 
 
-def _infer(use, endpoint, model):
+def requested_dimension(system, url, model):
+    assigned = (system.get("ai_assignments") or {}).get("embed")
+    if assigned == {"connection": url, "model": model}:
+        return system.get("infinity_embed_dim")
+    return None
+
+
+def _infer(use, endpoint, model, system):
     if use == "embed":
-        vectors = infinity.embed(endpoint, model, _TEXTS, allowed_urls=[endpoint.base_url])
+        try:
+            vectors = infinity.embed(endpoint, model, _TEXTS, allowed_urls=[endpoint.base_url],
+                                     requested_dim=requested_dimension(system, endpoint.base_url, model))
+        except embed_vectors.InvalidDimension as exc:
+            raise infinity.InfinityError("dimension", str(exc)) from None
         return f"{len(vectors[0])}次元"
     ranked = infinity.rerank(endpoint, model, _QUERY, _TEXTS, allowed_urls=[endpoint.base_url])
     return f"候補{len(ranked)}件の点数を確認"

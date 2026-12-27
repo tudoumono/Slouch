@@ -65,7 +65,7 @@ def test_owner_patch_reaches_readers_inside_the_part(monkeypatch):
 def test_owner_patch_reaches_readers_outside_the_part(monkeypatch):
     """置き場所への差し替えが、部品の外の読み手（道具の振り分け・道具の一覧・道具の有無・検索の束ね・埋め込みの次元の見積もり・
     ベクトルの足し直し）に届く（関数）。"""
-    from sherpa import agentic_search, disk_estimate, embeddings, mcp_server, tool_dispatch
+    from sherpa import agentic_search, disk_estimate_dim, embeddings, mcp_server, tool_dispatch
     from sherpa.es import base, indices, missing_vectors, reading, search
     from sherpa.ingest.runs import es_step
     from sherpa.parts.read import fused_search
@@ -84,7 +84,7 @@ def test_owner_patch_reaches_readers_outside_the_part(monkeypatch):
     monkeypatch.delenv("SHERPA_DISABLE_EMBED", raising=False)
     monkeypatch.setattr(embeddings, "cfg", lambda *a, **k: {"provider": "p", "model": "m"})
     monkeypatch.setattr(indices, "_index_meta", lambda world: {"embed_provider": "p", "embed_model": "m", "dim": 7})
-    assert disk_estimate._embed_dim("w") == (7, True)
+    assert disk_estimate_dim.embed_dim("w") == (7, True)
     monkeypatch.setattr(missing_vectors, "fill_missing_vectors", lambda world, ingest_no: {"filled": ingest_no})
     assert es_step._fill_missing_vectors_step("w", 3) == {"filled": 3}
 

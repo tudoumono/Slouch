@@ -178,7 +178,7 @@ def test_resolve_parent_return_region_tier_between_chunk_and_full(monkeypatch, t
     monkeypatch.setattr(indices, "_alias_targets", lambda w: ["physical"])
     monkeypatch.setattr(base, "available", lambda: True)
     monkeypatch.setattr(base, "_req", lambda *a, **kw: {"hits": {"hits": [
-        {"_source": {"chunk_id": cid}} for cid in ["c1", "c2"]]}})
+        {"fields": {"chunk_id": [cid]}} for cid in ["c1", "c2"]]}})
     # full（c1+c2+c3 全体）は入らないが、c1/c2 のヒット自身の chunk_id を対象にした region なら入る予算。
     out = rag_parent_return.resolve_parent_return(world, groups, budget_for_rag=400)
     assert out[0]["tier"] == "region"

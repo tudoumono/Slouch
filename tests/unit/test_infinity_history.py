@@ -6,7 +6,7 @@ import urllib.error
 
 import pytest
 
-from sherpa import infinity
+from sherpa import infinity, infinity_checks, ops_checks
 from sherpa.routers import ops_admin
 from sherpa.routers.extras import ai_registry as ai
 from sherpa.routers.extras import method_assignments
@@ -167,3 +167,26 @@ def test_unregistered_draft_can_still_be_checked_individually(env):  # noqa: F81
     run = _check(A, model=name, draft=ai.Model(name=name, embed=True, rerank=True))
     assert {row["status"] for row in run["results"]} == {"ok"}
     assert env.server.paths() == [A + "/embeddings", A + "/rerank"]
+
+
+def test_assignment_invalidates_check_at_default_dimension(env):  # noqa: F811
+    system = env.settings
+    system["infinity_embed_dim"] = 64
+    system["ai_assignments"] = {}
+    model = {"name": MODEL, "embed": True}
+    before = method_assignments._signature(system, A, model)
+    system["ai_assignments"]["embed"] = {"connection": A, "model": MODEL}
+    assert method_assignments._signature(system, A, model) != before
+
+
+def test_dimension_change_while_waiting_is_not_checked(env):  # noqa: F811
+    system = env.settings
+    system["infinity_embed_dim"] = 64
+    system["ai_assignments"] = {}
+    started = copy.deepcopy(system)
+    started[infinity_checks.TARGET] = {"connection": A, "model": MODEL, "registered_only": True}
+    system["ai_assignments"]["embed"] = {"connection": A, "model": MODEL}
+    assert ops_checks._conditions(started)["revision"] != ops_checks._conditions(system)["revision"]
+    row, = infinity_checks.run(["embed"], started)
+    assert row["status"] == "incomplete" and "次元" in row["reason"]
+    assert not env.server.paths()

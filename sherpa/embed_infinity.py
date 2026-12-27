@@ -14,6 +14,10 @@ from . import embed_request, embedding_choice, infinity, infinity_checks, infini
 PROVIDER = infinity_keys.KIND
 
 
+class UnrecoverableTransport(ConnectionError):
+    """待てば直るとは言えない通信の失敗（証明書・手元の資源・原因不明）。`infinity_recovery` は復旧を待たない。"""
+
+
 def assignment(system: dict) -> dict | None:
     """次回の検索データ作成に割り当てた `{connection, model}`。埋め込みを使わない設定・未割り当ては None。"""
     return None if infinity_checks.disabled("embed") else (system.get("ai_assignments") or {}).get("embed")
@@ -26,18 +30,36 @@ def require_allowed(system: dict, url: str, model: str) -> None:
         raise llm_hosts.PreflightRejected("埋め込み用に登録された Infinity のモデルではありません")
 
 
-def dimension(url: str, model: str, *, timeout_s: int) -> int | None:
+def assigned_dimension(system: dict) -> int | None:
+    """割り当て先へ決まった短い文を 1 件送って測った次元。割り当てが無い・許可や応答を確かめられないときは None。"""
+    from . import embed_config
+    chosen = assignment(system)
+    if not chosen:
+        return None
+    try:
+        require_allowed(system, chosen["connection"], chosen["model"])
+        return dimension(chosen["connection"], chosen["model"],
+                         timeout_s=embed_config.effective_embed_request_timeout(system),
+                         **embed_config.requested_dimension(system, "infinity"))
+    except llm_hosts.PreflightRejected:
+        return None
+
+
+def dimension(url: str, model: str, *, timeout_s: int, requested_dim: int | None = None) -> int | None:
     """1 件を実際に埋め込んで次元を測る。測れなければ None。"""
     if embedding_choice.deferred():
         return None
     vectors, _failure = embed_request.reach_with_failure(
-        ["dimension probe"], {"provider": PROVIDER, "url": url, "model": model, "dim": None, "timeout_s": timeout_s},
+        ["dimension probe"], {"provider": PROVIDER, "url": url, "model": model, "dim": None, "timeout_s": timeout_s,
+                              **({"requested_dim": requested_dim} if requested_dim else {})},
         deadline_s=timeout_s)
-    return len(vectors[0]) if vectors else None
+    dim = len(vectors[0]) if vectors else None
+    return dim if not requested_dim or dim == requested_dim else None
 
 
 def send(texts: list, c: dict, timeout: float) -> list:
     """1 回分の送信（再送なし）。`timeout` は設定の読み直しと送信の合計。"""
+    from . import embed_vectors
     until = time.monotonic() + timeout
     url, model = c["url"], c["model"]
     if infinity_checks.disabled("embed"):
@@ -53,7 +75,11 @@ def send(texts: list, c: dict, timeout: float) -> list:
         raise llm_hosts.PreflightRejected("設定の読み直しで期限を過ぎたため送信しません")
     embed_request.check_send()  # 設定の読み直しを待つ間の停止要求で、本文を送らない
     try:
-        vectors = infinity.embed(endpoint, model, texts, allowed_urls=[url], dimension=c.get("dim"), timeout=remaining)
+        vectors = infinity.embed(endpoint, model, texts, allowed_urls=[url], dimension=c.get("dim"),
+                                 requested_dim=c.get("requested_dim"), timeout=remaining)
+    except embed_vectors.InvalidDimension as exc:
+        embed_request._note_failure(embed_request.EmbedFailure("dimension"))
+        raise llm_hosts.PreflightRejected(str(exc)) from None
     except infinity.InfinityError as exc:
         raise _send_error(exc) from None
     metering.acc_add(None)  # 応答の使用量は通信部品が返さないので、トークンは不明として数える
@@ -67,7 +93,7 @@ def _send_error(exc: infinity.InfinityError) -> Exception:
     if exc.kind == "timeout":
         return TimeoutError()
     if exc.kind == "transport":
-        return ConnectionError()
+        return ConnectionError() if exc.recoverable else UnrecoverableTransport()
     embed_request._log.warning("infinity embedding response rejected: kind=%s", exc.kind)
     embed_request._note_failure(embed_request.EmbedFailure("dimension" if exc.kind == "dimension" else "invalid"))
     return exc

@@ -190,11 +190,11 @@ def test_parent_failure_keeps_child_reports_coverage_and_recovers(env, monkeypat
         encoding="utf-8")
     hit = _hit("c1", "a.docx")
     hit["_source"].update(parent_id="p1", ext=".docx")
-    parent = {"hits": {"hits": [hit, _hit("c2", "a.docx")]}}
+    parent = {"hits": {"hits": [{"fields": {"chunk_id": [cid]}} for cid in ("c1", "c2")]}}
     response = {**parent, **partial}
 
     def request(method, path, body=None, **kw):
-        return response if body.get("_source") == ["chunk_id"] else {"hits": {"hits": [hit]}}
+        return response if body.get("docvalue_fields") == ["chunk_id"] else {"hits": {"hits": [hit]}}
 
     monkeypatch.setattr(base, "_req", request)
     for issue, response in (("parent_lookup_failed", response),

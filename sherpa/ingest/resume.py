@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 
 from .. import store, worlds
 from ..env_int import env_int
-from . import background
+from . import background, resume_control
 
 _log = logging.getLogger("sherpa")
 
@@ -29,8 +29,12 @@ def enabled() -> bool:
 def _start_sync(world_id: str, op: str = "refresh", payload: dict | None = None) -> bool:
     from .runs import stage_progress
 
+    if (payload or {}).get("resume"):
+        fingerprint = resume_control.fingerprint(payload)
+    else:
+        fingerprint = json.dumps(payload or {}) if op == "refresh" else "{}"
     _run_id, joined = background.submit(
-        world_id, op, json.dumps(payload or {}) if op == "refresh" else "{}", payload,
+        world_id, op, fingerprint, payload,
         progress={"stage": "accepted", "stage_label": stage_progress.STAGE_LABELS["accepted"],
                   "done": None, "total": None, "updated_at": datetime.now(timezone.utc).isoformat()})
     return not joined
@@ -65,6 +69,13 @@ def resume_interrupted() -> list[str]:
             payload = c.get("payload") or {}
             if op == "delete":
                 accepted = _start_sync(wid, "delete", payload)
+            elif payload.get("resume"):
+                # 費用の確認が済んだ変更なので引き継ぐ。保存済みなら続きから、まだなら実行時に状態を確かめ直して適用する
+                accepted = _start_sync(wid, "refresh", {k: payload[k] for k in ("resume", "confirm_cost", "uid") if k in payload})
+            elif payload.get("embedding") == "fill":
+                # 中断時は送信結果が分からないため、費用を確認した手動の補充だけを受け付ける。
+                _log.warning("中断した埋め込みの補充は自動で再開しません。取り込み状況を確認してください: world=%s", wid)
+                continue
             elif "embedding" in payload:
                 accepted = _start_sync(wid, "refresh", {"embedding": payload["embedding"]})
             else:

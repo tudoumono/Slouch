@@ -1,16 +1,18 @@
 """ファイルごとの変換結果のキャッシュ（原本のパスの鍵と、内容一致の索引）。"""
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import shutil
 import sqlite3
 from pathlib import Path
 
-from ... import json_io
+from ... import json_io, worlds
+from ...publication import binding
 from .. import mem_guard
 from ..office_observation import _build_figure_texts, _build_observation_set  # noqa: F401
-from . import base, arms_state, sigs, evidence_build
+from . import base, arms_state, sigs, evidence_build, conv_cache_integrity
 
 
 # ---- per-file 変換結果キャッシュ ----
@@ -33,6 +35,16 @@ _CONV_CACHE_FAILED_DELTA_KEYS = ("document_ir_failed", "evidence_ir_failed", "ra
 def _conv_cache_root_for(derived_md_dir) -> Path:
     """派生 MD dir と同階層の per-file 変換結果キャッシュ dir。`md`/`rag`/`ir` の兄弟に置くため、改名 2 回の差し替えに巻き込まれず再ビルドを跨いで残る。"""
     return Path(derived_md_dir).parent / _CONV_CACHE_DIRNAME
+
+
+def _conv_cache_shared_root(world: str | None, cache_root: Path) -> Path | None:
+    """同じ資料フォルダのもう一方の検索データ（A／B）の変換結果キャッシュ。無い・置き場が既定と違うときは None。
+    守ること: 呼び出し元は読むだけ。中身はハードリンクで共有する（設計: docs/design/rag.md「変換結果の保存と戻し」）。"""
+    if not world or Path(cache_root).parent != worlds.derived_dir(world).resolve():
+        return None
+    with binding.select(world, {"slot": "A" if binding.secondary(world) else "B"}):
+        other = worlds.derived_dir(world) / _CONV_CACHE_DIRNAME
+    return other if other.is_dir() and not other.is_symlink() and not other.parent.is_symlink() else None
 
 
 def _current_conv_cache_pipeline_sig() -> str:
@@ -159,13 +171,14 @@ def _conv_cache_lookup(cache_root: Path, rel: str, want_key: str) -> tuple[dict,
 def _conv_cache_validate_slot(meta: dict, content_dir: Path, rel: str) -> tuple[dict, Path] | None:
     """スロットのメタと内容が揃い、成功結果として再利用できるときだけ返す。"""
     rep_delta = meta.get("rep_delta")
-    if not isinstance(rep_delta, dict) or not content_dir.is_dir():
+    if not isinstance(rep_delta, dict):
         return None
     if any(rep_delta.get(k) for k in _CONV_CACHE_FAILED_DELTA_KEYS):
         return None
-    files = meta.get("files")
-    if isinstance(files, list) and not all(isinstance(f, str) and (content_dir / f).is_file() for f in files):
-        return None                                       # 中身が欠けた枠（消す途中で止まった等）は当たりにしない
+    damage = conv_cache_integrity.find_damage(meta, content_dir, rel, _CONV_CACHE_SIDECAR_SUFFIXES)
+    if damage is not None:                                # 欠けた・壊れた枠は当たりにしない（枠は消さず、変換し直したときに入れ替える）
+        base._log.warning("変換結果キャッシュの枠が保存時と違うため使いません: %s・理由: %s", rel, damage)
+        return None
     cached_meta = json_io.read_json(content_dir / "md" / (rel + ".md.meta.json"), default=None)
     legacy_failure = rep_delta.get("legacy_failure")
     if legacy_failure is not None and not _legacy_failure_still_valid(legacy_failure):
@@ -217,8 +230,8 @@ def _conv_cache_content_lookup(cache_root: Path, content_hash: str, pipeline_sig
 
 def _conv_cache_register_content(cache_root: Path, rel: str, content_hash: str,
                                  pipeline_sig: str, source_ext: str, *, force_index: bool = False) -> bool:
-    """一次ヒットした旧スロットへ内容情報を補い、二次索引へ登録する。"""
-    meta_path, _content_dir = _conv_cache_slot(cache_root, rel)
+    """一次ヒットした旧スロットへ内容情報と保存時の大きさを補い、二次索引へ登録する。"""
+    meta_path, content_dir = _conv_cache_slot(cache_root, rel)
     meta = json_io.read_json(meta_path, default=None)
     if not isinstance(meta, dict):
         return False
@@ -228,14 +241,18 @@ def _conv_cache_register_content(cache_root: Path, rel: str, content_hash: str,
     metadata_matches = (meta.get("content_hash") == content_hash
                         and meta.get("pipeline_sig") == pipeline_sig
                         and meta.get("source_ext") == source_ext)
-    if metadata_matches and not force_index:
+    measured = ({} if meta.get("sizes") is not None
+                else conv_cache_integrity.measure(meta, content_dir, rel, _CONV_CACHE_SIDECAR_SUFFIXES))
+    needs_index = force_index or not metadata_matches
+    if not needs_index and not measured:
         return True
     try:
-        if not _conv_cache_index_put(cache_root, rel, content_hash, pipeline_sig, source_ext):
+        if needs_index and not _conv_cache_index_put(cache_root, rel, content_hash, pipeline_sig, source_ext):
             return False
-        if not metadata_matches:
+        if measured or not metadata_matches:
             json_io.write_json_atomic(meta_path, {
-                **meta, "content_hash": content_hash, "pipeline_sig": pipeline_sig, "source_ext": source_ext,
+                **meta, **measured,
+                "content_hash": content_hash, "pipeline_sig": pipeline_sig, "source_ext": source_ext,
             })
         return True
     except OSError:
@@ -274,30 +291,60 @@ def _link_or_copy(src, dst) -> None:
         try:
             os.link(src, dst)
             return
-        except OSError:
+        except OSError as exc:
+            if base.disk_full(exc):
+                raise
             base._log.debug("ハードリンクできないためコピーします: %s", src, exc_info=True)
     shutil.copy2(src, dst)
 
 
-def _conv_cache_restore(content_dir: Path, rel: str, dr: Path, dr_rag: Path, dr_ir: Path) -> bool:
-    """キャッシュ内容一式を 3 層のステージングへ戻す（ハードリンク・作れなければコピー。成功時 True）。失敗（OSError）したら呼び出し元は実変換へフォールバックする。"""
+def _copy_assets(src: Path, dst: Path, copy_file) -> None:
+    """copytree は容量不足を集約して errno を失うため、最初の失敗をそのまま返す。"""
+    if src.is_symlink():
+        raise OSError(errno.EINVAL, "画像のリンクは共有できません")
+    dst.mkdir(parents=True)
+    for child in src.iterdir():
+        if child.is_symlink():
+            raise OSError(errno.EINVAL, "画像のリンクは共有できません")
+        if child.is_dir():
+            _copy_assets(child, dst / child.name, copy_file)
+        else:
+            copy_file(child, dst / child.name)
+    shutil.copystat(src, dst)
+
+
+class RestoreCleanupError(RuntimeError):
+    """復元先のリンクを除去できず、再変換も公開も安全に続けられない。"""
+
+
+def _conv_cache_restore(content_dir: Path, rel: str, dr: Path, dr_rag: Path, dr_ir: Path, *, own: bool = True) -> bool:
+    """キャッシュ内容一式を 3 層のステージングへ戻す（`own=False` はもう一方の検索データの置き場＝何も消さない。ハードリンク・作れなければコピー。成功時 True）。失敗（OSError）したら呼び出し元は実変換へフォールバックする。"""
     roots = {"md": dr, "rag": dr_rag, "ir": dr_ir}
+    placed = []
+    assets_dst = None
     try:
-        (content_dir / "ir" / (rel + ".document.json")).unlink(missing_ok=True)   # 旧版が残した読み手の無いファイル（公開側と実体を共有していて、残すとディスクが返らない）
+        if own:
+            (content_dir / "ir" / (rel + ".document.json")).unlink(missing_ok=True)   # 旧版が残した読み手の無いファイル（公開側と実体を共有していて、残すとディスクが返らない）
         for suffix in _CONV_CACHE_SIDECAR_SUFFIXES:
             src = content_dir / base._LAYER_FOR_SIDECAR_SUFFIX[suffix] / (rel + suffix)
             if not src.is_file():
                 continue
             dst = roots[base._LAYER_FOR_SIDECAR_SUFFIX[suffix]] / (rel + suffix)
             dst.parent.mkdir(parents=True, exist_ok=True)
+            placed.append(dst)
             _link_or_copy(src, dst)
         assets_src = content_dir / "rag" / (rel + ".assets")
         if assets_src.is_dir():
             assets_dst = dr_rag / (rel + ".assets")
-            shutil.rmtree(assets_dst, ignore_errors=True)
-            shutil.copytree(assets_src, assets_dst, copy_function=_link_or_copy)
+            if assets_dst.exists():
+                shutil.rmtree(assets_dst)
+            _copy_assets(assets_src, assets_dst, copy_file=_link_or_copy)
         return True
-    except OSError:
+    except OSError as exc:
+        # 実変換が公開側と共有中のリンクを上書きしないよう、途中まで配置した分を先に外す。
+        _remove_restored(tuple(placed), assets_dst)
+        if base.disk_full(exc):
+            raise
         base._log.warning(
             "変換結果キャッシュの復元に失敗しました（実変換へフォールバックします）: %s", rel, exc_info=True)
         return False
@@ -330,7 +377,7 @@ def _conv_cache_restore_content(content_dir: Path, cached_rel: str, rel: str,
         assets_src = content_dir / "rag" / (cached_rel + ".assets")
         shutil.rmtree(assets_dst, ignore_errors=True)
         if assets_src.is_dir():
-            shutil.copytree(assets_src, assets_dst, copy_function=_link_or_copy)
+            _copy_assets(assets_src, assets_dst, copy_file=_link_or_copy)
         extracted = evidence_ir.read_json_file(evidence_dst)
         observation_set = _build_observation_set(extracted, rel, assets_dst)
         rendered = api.render(
@@ -342,22 +389,31 @@ def _conv_cache_restore_content(content_dir: Path, cached_rel: str, rel: str,
         api.write_chunks_atomic(dr_rag / (rel + ".rag_chunks.jsonl"), rendered.chunks)
         storage.write_json_atomic(dr_ir / (rel + ".context.json"), rendered.context, extracted)
         return True
-    except Exception:
-        base._log.warning(
-            "内容一致の変換結果キャッシュを戻せませんでした（実変換へフォールバックします）: %s", rel,
-            exc_info=True)
+    except Exception as exc:
         _remove_restored(targets, assets_dst)
+        if isinstance(exc, OSError) and base.disk_full(exc):
+            raise
+        base._log.warning("内容一致のキャッシュ復元に失敗し再変換します: %s", rel, exc_info=True)
         return False
 
 
-def _remove_restored(targets: tuple, assets_dst: Path) -> None:
-    """内容一致の復元で置いた派生物を消す（実変換へ戻る前）。"""
+def _remove_restored(targets: tuple, assets_dst: Path | None) -> None:
+    first = None
     for target in targets:
         try:
             target.unlink(missing_ok=True)
-        except OSError:
-            pass
-    shutil.rmtree(assets_dst, ignore_errors=True)
+        except OSError as exc:
+            first = first or exc
+    if assets_dst is not None:
+        try:
+            shutil.rmtree(assets_dst)
+        except FileNotFoundError as exc:
+            if os.path.lexists(assets_dst):
+                first = first or exc
+        except OSError as exc:
+            first = first or exc
+    if first is not None:
+        raise RestoreCleanupError("変換キャッシュの復元先を片付けられません") from first
 
 
 def remove_document_json(derived_md_dir) -> tuple[int, int]:
@@ -393,6 +449,7 @@ def _conv_cache_store(cache_root: Path, rel: str, key: str, rep_delta: dict,
     tmp_dir = content_dir.with_name(content_dir.name + ".tmp")
     try:
         _conv_cache_index_remove(cache_root, rel)
+        conv_cache_integrity.drop_links(content_dir, tmp_dir, rel)
         shutil.rmtree(tmp_dir, ignore_errors=True)
         wrote_any = False
         files: list[str] = []
@@ -408,21 +465,28 @@ def _conv_cache_store(cache_root: Path, rel: str, key: str, rep_delta: dict,
             wrote_any = True
         assets_src = dr_rag / (rel + ".assets")
         if assets_src.is_dir():
-            shutil.copytree(assets_src, tmp_dir / "rag" / (rel + ".assets"), copy_function=_link_or_copy)
+            def store_asset(src, dst):
+                _link_or_copy(src, dst)
+                files.append(Path(dst).relative_to(tmp_dir).as_posix())
+
+            _copy_assets(assets_src, tmp_dir / "rag" / (rel + ".assets"), copy_file=store_asset)
             wrote_any = True
         if not wrote_any:                     # 何も書かれなかった rel はキャッシュする意味が無い
             shutil.rmtree(tmp_dir, ignore_errors=True)
             return
+        sizes = conv_cache_integrity.sizes_of(tmp_dir, files)
         meta_path.unlink(missing_ok=True)     # 守ること: 中身を入れ替える前に古い鍵を消す（途中で止まった枠を古い鍵で当てない）
         shutil.rmtree(content_dir, ignore_errors=True)
         tmp_dir.rename(content_dir)
-        meta = {"key": key, "rep_delta": rep_delta, "files": files}
+        meta = {"key": key, "rep_delta": rep_delta, "files": files, "sizes": sizes}
         if content_hash is not None and pipeline_sig is not None and source_ext is not None:
             if _conv_cache_index_put(cache_root, rel, content_hash, pipeline_sig, source_ext):
                 meta.update(content_hash=content_hash, pipeline_sig=pipeline_sig, source_ext=source_ext)
         json_io.write_json_atomic(meta_path, meta)
-    except OSError:
+    except OSError as exc:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+        if base.disk_full(exc):
+            raise
         base._log.warning(
             "変換結果キャッシュの保存に失敗しました（次回 sync も実変換します）: %s", rel, exc_info=True)
 

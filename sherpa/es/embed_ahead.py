@@ -5,13 +5,16 @@
 """
 from __future__ import annotations
 
+import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
-from .. import embeddings
+from .. import embed_request, embeddings
+from ..ingest import background, recovery_context
 from ..publication import binding, cache
-from . import checkpoints, embed_cache, embed_fill, embed_keep
+from . import checkpoints, embed_cache, embed_fill, embed_keep, embed_salvage
 
 _MIN_GROUPS = 4  # 処理待ちにしてよいまとまりの数の下限（先頭を含む）
 
@@ -31,10 +34,13 @@ class Ahead:
     """`put` したまとまりを、順に `process(文の束, **_embed_fill へ渡す分)` で処理する。Infinity 以外と並列 1 では、受け取るたびにそのまま処理する。
     守ること: 送る前に、停止要求・空き・今の宛先のモデルを確かめる。新しい宛先の印は、先頭から順に処理して最初に取れたときに書く。
     空きで止めない処理（足し直し）は `check_space` を偽にする。
+    `wait_check` を偽にすると、宛先の確かめでは接続先の回復を待たず、確かめられなければ何も送らずに `put` が False を返す（呼び出し元のスレッドを長く塞がない）。
     """
 
-    def __init__(self, world: str, run, guard, process, *, check_space: bool = True):
+    def __init__(self, world: str, run, guard, process, *, check_space: bool = True, wait_check: bool = True):
         self._world, self._run, self._guard, self._process, self._check_space = world, run, guard, process, check_space
+        self._wait_check = wait_check
+        self._closed = threading.Event()
         parallel = parallel_of(run.ec)
         self._pool = ThreadPoolExecutor(max_workers=parallel, thread_name_prefix="embed-ahead") if parallel > 1 else None
         self._limit = _group_limit(run.ec, parallel)
@@ -49,12 +55,16 @@ class Ahead:
             if self._check_space:
                 checkpoints._space_point(self._world)
             keys, cached, lacking = self._look(buf, only_async)
-            ready = lacking is not None   # None なら、下で処理待ちを全部終えてからこのまとまりを処理する（照合と先読みを重ねない）
+            # 偽なら、下で処理待ちを全部終えてからこのまとまりを処理する（None は、照合と先読みを重ねないため）
+            ready = lacking is not None and self._can_keep(lacking)
         if only_async and not ready:
             return False
         if only_async and not lacking:
             return True
-        self._waiting.append((buf, keys, cached, *(self._start(lacking) if ready else (None, None))))
+        sending, target = self._start(lacking) if ready else (None, None)
+        if not self._wait_check and target is not None and target[0] == embed_keep.UNCHECKED:
+            return False
+        self._waiting.append((buf, keys, cached, sending, target))
         while self._waiting and (not ready or len(self._waiting) >= self._limit or self._head_done()):
             if not self._take():
                 return False
@@ -73,31 +83,91 @@ class Ahead:
                 return False
         return True
 
-    def close(self) -> None:
-        """途中で止まったときの後始末。未着手の送信を取り消し、送ってしまった分の終わりを待つ。"""
+    @contextmanager
+    def saving_on_low_disk(self):
+        """この中で空きの不足（`LowDiskStop`・並行するグラフの空きの不足による `GraphWriteFailed`）で止まったら、送信を全部やめてから、
+        受け取り済みの分をキャッシュに残して、同じ例外を投げ直す。`close` の内側で使う。"""
+        try:
+            yield
+        except (background.LowDiskStop, checkpoints.GraphWriteFailed) as exc:
+            stop = exc if isinstance(exc, background.LowDiskStop) else checkpoints.graph_low_disk()
+            if stop is not None:   # グラフのほかの失敗では保存しない
+                self._stop_sending()
+                unsaved = [sending for *_group, sending, _target in self._waiting if sending is not None and sending.unsaved]
+                embed_salvage.save_received(self._world, unsaved, self._guard, self._run.measure, stop)
+            raise
+
+    def _stop_sending(self) -> None:
+        """未着手の送信と回復待ちを取り消し、送ってしまった分の終わりを待つ。"""
+        self._closed.set()
         if self._pool is None:
             return
+        for *_group, sending, _target in self._waiting:   # 先にやめさせないと、下の待ちが再送の終わりまで延びる
+            if sending is not None:
+                sending.cancel()
         self._pool.shutdown(wait=True, cancel_futures=True)
+
+    def close(self) -> None:
+        """途中で止まったときの後始末。送信をやめ、受け取っていない分を捨てる。"""
+        self._stop_sending()
         while self._waiting:
             *_group, sending, _target = self._waiting.popleft()
             if sending is not None:
                 sending.discard(self._run.measure)
+
+    @contextmanager
+    def _cancel_on_close(self):
+        """この中で始めた送信は、`close` の後は次の送信の直前（回復待ちの間を含む）で止まる。"""
+        before = embed_request._send_check.get()
+
+        def check() -> None:
+            if self._closed.is_set():
+                raise embed_request.SendCancelled
+            if before is not None:
+                before()
+
+        token = embed_request._send_check.set(check)
+        try:
+            yield
+        finally:
+            embed_request._send_check.reset(token)
+
+    def _send(self, key_text: dict, olds: list) -> embed_salvage.Sending:
+        ec = self._run.ec
+        args = (list(key_text.values()), ec, self._world, olds, self._pool, list(key_text), self._guard.isolation)
+        if not recovery_context.active(ec):
+            return embed_salvage.Sending(*args)
+        with self._cancel_on_close():
+            return embed_salvage.Sending(*args)
 
     def _head_done(self) -> bool:
         *_group, sending, _target = self._waiting[0]
         return sending is None or sending.done()
 
     def _take(self) -> bool:
-        buf, keys, cached, sending, target = self._waiting.popleft()
+        group = self._waiting.popleft()
+        buf, keys, cached, sending, target = group
         try:
             return self._process(buf, **({} if self._pool is None else {
                 "pool": self._pool, "ahead": sending, "target": target, "keys": keys, "cached": cached}))
+        except (background.LowDiskStop, checkpoints.GraphWriteFailed):
+            self._waiting.appendleft(group)   # まだ保存していなければ、`saving_on_low_disk` が保存するか `close` が捨てる
+            sending = None
+            raise
         finally:
             if sending is not None:
                 sending.discard(self._run.measure)
 
+    def _can_keep(self, lacking: dict) -> bool:
+        """`lacking` を先に送っても、空きの不足で止まったときに、処理待ちの分と合わせてキャッシュに残せる空きがあるか。
+        ES と同じディスクだと、止まった時にはキャッシュの側も下限を切っていて残せない。並行する bulk の書込の分も残して下限に届く前に、1 まとまりずつ送って保存する形へ落とす。"""
+        if not lacking or not self._check_space or not (background.in_run() or background.in_followup()):
+            return True
+        waiting = sum(len(sending.keys) for *_group, sending, _target in self._waiting if sending is not None)
+        return embed_salvage.has_room(self._world, waiting + len(lacking), self._run.ec["dim"], es_writing=True)
+
     def _look(self, buf: list, only_async: bool = False) -> tuple:
-        """`(鍵の列, キャッシュにある鍵, キャッシュにも処理待ちのまとまりにも無い文 {鍵: 文})`。
+        """`(鍵の列, キャッシュにある鍵, キャッシュにも処理待ちのまとまりにも無い文 {鍵: 文})`。隔離済みの文は、最後に入れない（送り直さない）。
         宛先の印が確定する前に、別の側からの複製かキャッシュの照合が要りうるまとまりは、最後が None（先に送らない）。
         only_async では、保存した印があれば、自分の側のキャッシュに無い文だけを返す（送る前に `_start` がその印と比べる）。
         守ること: 印が確定する前に当たった鍵と、処理待ちと重なる鍵は「ある」に入れない（まとまりを処理するときに引き直す）。ベクトルは持ち越さない。"""
@@ -116,11 +186,13 @@ class Ahead:
                 self._resume_refs = embed_keep.send_refs(self._world, ec, None)
             if not self._resume_refs:
                 return keys, frozenset(), None
-        return keys, frozenset(hits if checked else ()), {k: t for k, t in key_text.items() if k not in hits}
+        return keys, frozenset(hits if checked else ()), {
+            k: t for k, t in key_text.items() if k not in hits and not embed_fill.is_isolated(self._world, ec, k)}
 
     def _start(self, key_text: dict) -> tuple:
         """`_look` が見つけた、無い文を送り始める。返値 `(送った分か None, ここで宛先を確かめたなら _check_target の返値)`。"""
-        ec, guard, started = self._run.ec, self._guard, time.monotonic()
+        guard, started = self._guard, time.monotonic()
+        ec = self._run.ec if self._wait_check else recovery_context.detach(self._run.ec)   # 確かめだけに使う（本文は `_send` が送る）
         first, need = not guard.checked and not guard.olds, list(key_text)
         if first and self._resume_refs:
             # 再開時に読めた印で照合する。再読失敗で新規扱いにしない。
@@ -133,5 +205,5 @@ class Ahead:
         sending = None
         if need and target[1]:
             checkpoints._stop_point()   # 宛先を確かめている間の停止要求で、本文を送らない
-            sending = embed_fill._Sending(list(key_text.values()), ec, self._world, target[1], self._pool, need)
+            sending = self._send(key_text, target[1])
         return sending, (target if first else None)

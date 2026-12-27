@@ -425,7 +425,9 @@ def _continuation_target(name: str, args: dict, result: dict) -> tuple[str, dict
     if _is_int(result.get("next_offset")):
         return name, {**args, "offset": result["next_offset"], "generation": result.get("generation")}
     if _is_int(result.get("next_line")):
-        return "read_doc", {"doc_id": args.get("doc_id"), "start_line": result["next_line"],
+        # 人向け MD と検索用 rag.md は行番号が違うため、呼び出しと同じ本文の続きを読ませる
+        return "read_doc", {"doc_id": args.get("doc_id"), "derived_view": args.get("derived_view"),
+                            "start_line": result["next_line"],
                             "start_char": result.get("next_char") if _is_int(result.get("next_char")) else None}
     end, total = result.get("end_line"), result.get("total_lines")
     if _is_int(end) and _is_int(result.get("next_char")):

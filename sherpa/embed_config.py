@@ -16,11 +16,14 @@ EMBED_TIMEOUT_MAX = 600
 EMBED_BATCH_DEFAULT = embed_vectors._BATCH
 EMBED_BATCH_MIN = 1
 EMBED_BATCH_MAX = 200
+EMBED_TABLE_MAX_ROWS_DEFAULT = 20
+EMBED_TABLE_MAX_ROWS_MIN = 1
+EMBED_TABLE_MAX_ROWS_MAX = 50
 # 並列度（システム設定 `embed_parallel`）の既定・範囲。env フォールバックは持たない
 EMBED_PARALLEL_DEFAULT = 4
 EMBED_PARALLEL_MIN = 1
 EMBED_PARALLEL_MAX = 16
-# OpenAI の埋め込みの次元（システム設定 `embed_dim`）の範囲。Ollama はモデルごとの固定次元でこの設定を使わない
+# 管理画面で指定できる埋め込みの次元の範囲
 EMBED_DIM_MIN = 64
 EMBED_DIM_MAX = 4096
 # OpenAI の埋め込みモデル名 → 既定の次元。表に無いモデル（Azure のデプロイ名など）は `_MODELS["openai"]` の次元
@@ -32,8 +35,8 @@ _MODELS = {"openai": ("text-embedding-3-small", 1536),
 EMBED_PROVIDERS = ("auto", "ollama")
 EMBED_PROVIDER_DEFAULT = "auto"
 _OLLAMA_DIM_FAIL_TTL = 60.0
-_ollama_dim_cache: dict = {}  # (url, model) -> 実測次元
-_ollama_dim_failed: dict = {}  # (url, model) -> 失敗時刻
+_ollama_dim_cache: dict = {}  # (url, model[, requested_dim]) -> 実測次元
+_ollama_dim_failed: dict = {}  # (url, model[, requested_dim]) -> 失敗時刻
 
 
 def effective_embed_parallel(system_settings: dict | None) -> int:
@@ -62,6 +65,12 @@ def effective_embed_request_timeout(system_settings: dict | None) -> int:
 def effective_embed_batch_size(system_settings: dict | None) -> int:
     """1 回の要求に載せる件数の上限。システム設定 `embed_batch_size`（1〜200）。未設定・範囲外・非整数は既定 50。"""
     return _effective_int(system_settings, "embed_batch_size", EMBED_BATCH_DEFAULT, EMBED_BATCH_MIN, EMBED_BATCH_MAX)
+
+
+def effective_embed_table_max_rows(system_settings: dict | None) -> int:
+    """新しい登録フォルダで一つのベクトルにまとめる表の行数の上限。"""
+    return _effective_int(system_settings, "embed_table_max_rows", EMBED_TABLE_MAX_ROWS_DEFAULT,
+                          EMBED_TABLE_MAX_ROWS_MIN, EMBED_TABLE_MAX_ROWS_MAX)
 
 
 def openai_model_max_dim(model: str | None) -> int:
@@ -116,32 +125,47 @@ def effective_embed_provider(system_settings: dict | None, *, strict: bool = Fal
     return value if value in EMBED_PROVIDERS else EMBED_PROVIDER_DEFAULT
 
 
-def remember_ollama_dim(url: str, model: str, dim: int) -> None:
+def requested_dimension(system: dict, provider: str) -> dict:
+    value = system.get(f"{provider}_embed_dim")
+    if type(value) is int and EMBED_DIM_MIN <= value <= EMBED_DIM_MAX:
+        return {"requested_dim": value}
+    return {}
+
+
+def _dim_key(url, model, requested_dim):
+    return (url, model, requested_dim) if requested_dim else (url, model)
+
+
+def remember_ollama_dim(url: str, model: str, dim: int, *, requested_dim=None) -> None:
     """応答の長さから分かった Ollama の次元を保存し、測れなかった印を消す。"""
-    _ollama_dim_cache[(url, model)] = dim
-    _ollama_dim_failed.pop((url, model), None)
+    key = _dim_key(url, model, requested_dim)
+    _ollama_dim_cache[key] = dim
+    _ollama_dim_failed.pop(key, None)
 
 
 def ollama_embed_dim(url: str, model: str, *, probe: bool = True, index_dim: int | None = None,
-                     timeout_s: int = embed_request._TIMEOUT) -> int | None:
+                     timeout_s: int = embed_request._TIMEOUT, requested_dim: int | None = None) -> int | None:
     """Ollama 埋め込みモデルの次元。実測（通常の送信と同じ経路で 1 件を埋め込み、応答の長さを採る・成功のみキャッシュ）が唯一の正。
     実測できなければ None（モデル名からの推測も 768 の仮定もしない）。
     `probe=False`（検索の経路）はネットワークへ出ない。保存済みの実測値、無ければ `index_dim`（索引のメタの次元）だけを返す。
     測るときの待ち時間は `timeout_s`（1 回の要求の待ち時間と同じ設定）。
     """
-    key = (url, model)
+    key = _dim_key(url, model, requested_dim)
     if key in _ollama_dim_cache:
         return _ollama_dim_cache[key]
+    if not probe and requested_dim and index_dim != requested_dim:
+        return None  # 応答は指定の次元でしか受け取らないので、指定と違う索引の次元を今の設定の次元として返さない
     if not probe or embedding_choice.deferred():
         return index_dim
     failed_at = _ollama_dim_failed.get(key)
     if failed_at is not None and time.monotonic() - failed_at < _OLLAMA_DIM_FAIL_TTL:
         return None
     vecs, _failure = embed_request.reach_with_failure(
-        ["dimension probe"], {"provider": "ollama", "url": url, "model": model, "dim": None, "timeout_s": timeout_s},
+        ["dimension probe"], {"provider": "ollama", "url": url, "model": model, "dim": None, "timeout_s": timeout_s,
+                              **({"requested_dim": requested_dim} if requested_dim else {})},
         deadline_s=timeout_s)
     dim = len(vecs[0]) if vecs else 0
-    if dim <= 0:
+    if dim <= 0 or (requested_dim and dim != requested_dim):
         _ollama_dim_failed[key] = time.monotonic()
         return None
     _ollama_dim_cache[key] = dim
@@ -186,7 +210,7 @@ def cfg(settings: dict | None = None, *, system_settings: dict | None = None,
         # Azure OpenAI は `model` にデプロイ名を送る。上書き元は `model_catalog`（openai/embed）
         from . import model_catalog
         model = model_catalog.resolve_model("openai", "embed", None, system_settings=sys_s) or m
-        d = effective_embed_dim(sys_s, model)  # OpenAI だけ設定で次元を選べる（`dimensions` で送る）
+        d = effective_embed_dim(sys_s, model)
         return {"provider": "openai", "key": key, "model": model, "dim": d, "parallel": parallel, **tuning,
                 "system_settings": sys_s}  # `_embed_batch` の接続先解決へ引き継ぐ
 
@@ -196,8 +220,10 @@ def cfg(settings: dict | None = None, *, system_settings: dict | None = None,
         url = _k.resolve_ollama_url(None, system_settings=sys_s, purpose="embed")
         model = _ollama_model(sys_s)
         timeout_s = effective_embed_request_timeout(sys_s)
-        dim = ollama_embed_dim(url, model, probe=probe, index_dim=index_dim, timeout_s=timeout_s)  # 実測が正。測れなければ None（768 を仮定しない）
-        return {"provider": "ollama", "url": url, "model": model, "dim": dim, "parallel": parallel, **tuning}
+        requested = requested_dimension(sys_s, "ollama")
+        dim = ollama_embed_dim(url, model, probe=probe, index_dim=index_dim, timeout_s=timeout_s, **requested)
+        return {"provider": "ollama", "url": url, "model": model, "dim": dim, "parallel": parallel,
+                **tuning, **requested}
 
     # 管理者が埋め込みを「ローカル（Ollama）」にしているときは、クラウド選択に関わらず中央 Ollama を使う。
     # クラウドへは倒さない。保存値が不正なら接続先を選ばず None（`cloud_selected_but_unavailable` が真になる）

@@ -5,14 +5,13 @@
 from __future__ import annotations
 
 import io
-import json
-import math
 import sqlite3
 import urllib.error
 
 import pytest
+from _embed_es import _ES
 
-from sherpa import corpus_docs, doc_text, embeddings, es_publish, metering, worlds
+from sherpa import corpus_docs, doc_text, embed_request, embeddings, es_publish, metering, worlds
 from sherpa.es import base, build, checkpoints, doc_replace, embed_cache, embed_fill, embed_keep, freshness, indices
 from sherpa.ingest import background
 from sherpa.routers import es_failure
@@ -61,64 +60,6 @@ class _Endpoint:
         return [_vec(t, c["dim"], self.flavor.get(url, 0)) for t in texts]
 
 
-class _ES:
-    """ES の偽物。公開中の索引（別名の指す先）の `_meta`・作った物理索引・bulk の中身を持つ。"""
-
-    def __init__(self):
-        self.published: dict | None = None
-        self.pub_name: str | None = None
-        self.created: list = []
-        self.metas: dict = {}
-        self.bodies: dict = {}
-        self.ids: dict = {}
-        self.knn_calls = 0
-        self.mapping_down = False
-        self.bare_404 = False                                      # 本文の無い 404（索引が無いと確かめられない）
-
-    def req(self, method, path, body=None, **kw):
-        if path.endswith("/_mapping") and method == "GET":
-            if self.mapping_down:
-                raise urllib.error.URLError(OSError("down"))
-            if self.bare_404:
-                raise urllib.error.HTTPError(path, 404, "missing", {}, io.BytesIO(b""))
-            if self.published is None:
-                raise urllib.error.HTTPError(path, 404, "missing", {}, io.BytesIO(
-                    json.dumps({"error": {"type": "index_not_found_exception"}, "status": 404}).encode()))
-            return {self.pub_name: {"mappings": {"_meta": dict(self.published)}}}
-        if "_bulk" in path:
-            idx = path.strip("/").split("/")[0]
-            lines = [json.loads(ln) for ln in body.strip().split("\n")]
-            self.bodies.setdefault(idx, []).extend(lines[1::2])
-            self.ids.setdefault(idx, []).extend(next(iter(a.values()))["_id"] for a in lines[0::2])
-            return {"errors": False, "items": []}
-        if path.endswith("/_search") and self.pub_name:
-            return self._search(body)
-        return {}
-
-    def _search(self, body: dict) -> dict:
-        rows = [(i, b) for i, b in zip(self.ids.get(self.pub_name, []), self.published_bodies()) if "embedding" in b]
-        if "knn" in body:
-            self.knn_calls += 1
-            q = body["knn"]["query_vector"]
-            want = set(body["knn"]["filter"]["ids"]["values"])
-            return {"hits": {"hits": [{"_id": i, "_score": (1 + _cos(q, b["embedding"])) / 2} for i, b in rows if i in want]}}
-        return {"hits": {"hits": [{"_id": i, "_source": {"text": b["text"]}} for i, b in rows[:body.get("size", 10)]]}}
-
-    def ensure_index(self, w, dim=None, emeta=None):
-        name = f"{W}-g{len(self.created) + 1}"
-        self.created.append(name)
-        self.metas[name] = dict(emeta or {})
-        indices._building[w] = name
-        return True
-
-    def activate(self, w, new_idx, row=None):
-        self.published, self.pub_name = dict(self.metas[new_idx]), new_idx
-        return es_publish.ACTIVATED
-
-    def published_bodies(self) -> list:
-        return self.bodies.get(self.pub_name, [])
-
-
 @pytest.fixture
 def env(monkeypatch, tmp_path):
     monkeypatch.setenv("SHERPA_MCP_PATH_RULES", "{}")
@@ -147,6 +88,7 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setattr(freshness, "_confirm_content_sig",
                         lambda w, sig, idx=None, **kw: es.metas[idx].__setitem__("content_sig", sig))
     embed_fill._embed_failed_at.clear()
+    monkeypatch.setattr(embed_fill, "_isolated_at", {})   # プロセスの間残るので、拒まれた文を次の試験へ持ち越さない
     return state, ep, es
 
 
@@ -168,10 +110,6 @@ def _keys(ec, texts) -> set:
 
 def _vectors(es) -> int:
     return sum("embedding" in b for b in es.published_bodies())
-
-
-def _cos(a, b) -> float:
-    return math.fsum(x * y for x, y in zip(a, b)) / math.sqrt(math.fsum(x * x for x in a) * math.fsum(y * y for y in b))
 
 
 def _sent(ep) -> list:
@@ -471,11 +409,12 @@ def test_partial_failure_stops_then_resumes_with_only_missing_and_new_text(env):
     assert _keys(ec_b, ["本文4改"]) <= set(_rows())
 
 
-def test_first_registration_publishes_without_vectors(env):
+def test_first_registration_with_dead_destination_is_not_published(env):
     state, ep, es = env
     ep.mode[URL_A] = "503"
-    r = _run(state)                                                # ⑥ 失うものが無い
-    assert r.get("error") is None and r["vectors_missing"] == 6 and es.pub_name is not None
+    r = _run(state)                                                # ⑥ 公開中の索引が無くても、欠けた索引は公開しない
+    assert r["error"] == "embedding_incomplete" and r["embed_failed"] == 6
+    assert es.pub_name is None and es.created == []
 
 
 def test_text_rejected_with_400_does_not_stop(env):
@@ -717,15 +656,72 @@ def test_lost_cache_and_unreadable_index_sends_nothing(env, monkeypatch, respons
     monkeypatch.setattr(es, "_search", real)
 
 
-def test_text_faults_three_groups_in_a_row_do_not_replace_the_index(env):
+def _record_sends(monkeypatch, ep) -> list:
+    """以降の 1 回ごとの送信の文を、拒まれた分も含めて溜める列を返す。"""
+    sends: list = []
+
+    def once(texts, c, timeout=0):
+        sends.append(list(texts))
+        return ep.once(texts, c, timeout)
+
+    monkeypatch.setattr(embeddings, "_embed_batch_once", once)
+    return sends
+
+
+def _isolating_pair(a: str, b: str) -> list:
+    """2 件とも拒まれるまとまりの送信: まとめて 1 回・決まった文・1 件ずつ・決まった文。"""
+    control = [embed_request._CONTROL_TEXT]
+    return [[a, b], control, [a], [b], control]
+
+
+@pytest.mark.parametrize("tail_cached, failed", [(False, 7), (True, 6)])
+def test_text_faults_three_groups_in_a_row_do_not_replace_the_index(env, monkeypatch, tail_cached, failed):
+    """拒まれた 6 件を後ろの 7 件の成功で隠さない。見限った後に送るはずだった分も失敗に数える。"""
+    state, ep, es = env
+    if tail_cached:                                                # 見限った後に送る分が無くても、公開しない
+        state["texts"]["z.md"] = "本文z"
+    _run(state)
+    pub, created = es.pub_name, list(es.created)
+    bad = [f"長すぎる本文{i}" for i in range(6)]
+    state["texts"].update({f"a{i}.md": text for i, text in enumerate(bad)})
+    state["texts"]["z.md"] = "本文z"
+    ep.reject.add("長すぎる")
+    sends = _record_sends(monkeypatch, ep)
+    r = _run(state)
+    assert r["error"] == "embedding_incomplete" and r["embed_failed"] == failed
+    assert es.pub_name == pub and es.created == created
+    assert sends == [s for i in (0, 2, 4) for s in _isolating_pair(bad[i], bad[i + 1])]   # 本文z は送らない
+    assert not embed_fill.any_isolated(W)                          # 同じ実行の後の段でも、個別のせいとして扱わない
+
+
+def test_two_refused_groups_do_not_stop_the_rest(env, monkeypatch):
     state, ep, es = env
     _run(state)
     pub = es.pub_name
-    state["texts"].update({f"a{i}.md": f"長すぎる本文{i}" for i in range(6)})
+    bad = [f"長すぎる本文{i}" for i in range(4)]
+    state["texts"].update({f"a{i}.md": text for i, text in enumerate(bad)})
     state["texts"]["z.md"] = "本文z"
     ep.reject.add("長すぎる")
-    r = _run(state)                                                # 3 まとまり続けて見限った後の残りは数える
-    assert r["error"] == "embedding_incomplete" and es.pub_name == pub
+    sends = _record_sends(monkeypatch, ep)
+    r = _run(state)
+    assert r.get("error") is None and r["vectors_missing"] == 4 and es.pub_name != pub
+    assert sends == [*_isolating_pair(*bad[:2]), *_isolating_pair(*bad[2:]), ["本文z"]]
+
+
+def test_single_refusals_among_cached_texts_do_not_stop_the_rest(env, monkeypatch):
+    """保存済みの文に混じる 1 件ずつの拒否は、3 まとまり続いても個別の入力のせいとして続ける。"""
+    state, ep, es = env
+    state["texts"].update({f"e{i}.md": f"続きの本文{i}" for i in range(4)})
+    _run(state)
+    pub = es.pub_name
+    bad = [f"長すぎる本文{i}" for i in (1, 3, 5)]
+    state["texts"].update(zip(("d1.md", "d3.md", "d5.md"), bad))
+    state["texts"]["z.md"] = "本文z"
+    ep.reject.add("長すぎる")
+    sends = _record_sends(monkeypatch, ep)
+    r = _run(state)
+    assert r.get("error") is None and r["vectors_missing"] == 3 and es.pub_name != pub
+    assert sends == [*(s for text in bad for s in ([text], [embed_request._CONTROL_TEXT])), ["本文z"]]
 
 
 def test_same_destination_and_first_registration_send_nothing_extra(env):

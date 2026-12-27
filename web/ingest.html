@@ -179,7 +179,49 @@ if (new URLSearchParams(location.search).get('embed') === '1') document.document
   <div class="folders wide">
     <div class="card" id="currentcard" style="margin-top:16px" hidden>
       <div class="card-body">
+      <!-- 容量不足で止まった初回取り込みの再開（ingest-resume.js） -->
+      <section id="resume-plan" class="resume-plan" aria-labelledby="resume-title" hidden>
+        <h3 id="resume-title">容量不足で止まった取り込みの再開</h3>
+        <p id="resume-message" role="status"></p>
+        <p id="resume-error" class="danger" role="alert" hidden></p>
+        <div id="resume-body" hidden>
+          <dl id="resume-facts"></dl>
+          <p id="resume-factnote" class="muted" hidden>再利用・再計算の件数は、今の照合結果です（停止時の確定数ではありません）。</p>
+          <fieldset id="resume-modes">
+            <legend>再開の条件</legend>
+            <div class="resume-line">
+              <label><input type="radio" name="resume-mode" id="resume-mode-current" value="current" checked> 現在の設定のまま</label>
+              <label><input type="radio" name="resume-mode" id="resume-mode-rows" value="rows"> 行数だけ変える</label>
+              <label><input type="radio" name="resume-mode" id="resume-mode-dim" value="dim"> 次元だけ変える</label>
+              <label><input type="radio" name="resume-mode" id="resume-mode-both" value="both"> 両方変える</label>
+            </div>
+            <div class="resume-line">
+              <label>行数 <input type="number" id="resume-rows" min="1" step="1" inputmode="numeric"></label>
+              <label>次元 <input type="number" id="resume-dim" min="1" step="1" inputmode="numeric"></label>
+              <button class="btn-secondary mini" type="button" id="resume-estimate" disabled>この条件を見積もる</button>
+            </div>
+          </fieldset>
+          <div id="resume-cautions" role="note" aria-label="再開の条件の注意" hidden></div>
+          <div class="resume-table" role="region" aria-label="再開の条件の比較" tabindex="0">
+            <table class="grid">
+              <thead><tr><th scope="col">条件</th><th scope="col">埋め込みの対象</th><th scope="col">再利用</th><th scope="col">再計算</th>
+                <th scope="col">作業中の最大追加量</th><th scope="col">完了後の追加量</th><th scope="col">現在の空き</th>
+                <th scope="col">余裕・不足</th><th scope="col">判定・注意</th><th scope="col">選択</th></tr></thead>
+              <tbody id="resume-options"></tbody>
+            </table>
+          </div>
+          <ul class="resume-notes">
+            <li>品質: 行数を増やすと、まとまりが粗くなり該当箇所を絞りにくくなることがあります。次元を減らすと、意味での検索の精度が下がることがあります。</li>
+            <li>費用: 再計算する分は埋め込みの接続先へ送ります。接続先によっては料金がかかります。</li>
+            <li>容量は推定値です。追加量は現在からの増加分、余裕・不足は安全のための余裕を引いた後の値です。「未確認」は 0 ではなく、値を取れなかったことを表します。</li>
+          </ul>
+          <p id="resume-next" role="status"></p>
+          <button class="btn-primary cost-caution" type="button" id="resume-start" aria-describedby="resume-next" disabled>この条件で再開</button>
+        </div>
+        <button class="btn-ghost mini" type="button" id="resume-reload">再開の情報を更新</button>
+      </section>
       <div id="list"><div class="muted">読み込み中…</div></div>
+      <div id="infinity-status" role="status" hidden></div>
       <div class="note" id="listmsg"></div>
       <div class="diskbox" id="listdisk" role="status" hidden></div>
       <div class="diffout" id="rowdiff"></div>
@@ -424,6 +466,7 @@ if (new URLSearchParams(location.search).get('embed') === '1') document.document
 <script src="ingest.js"></script>
 <script src="ingest-summary.js"></script>
 <script src="ingest-actions.js"></script>
+<script src="ingest-resume.js"></script>
 <script src="source-recheck.js"></script>
 <script src="ingest-recovery.js"></script>
 <script src="ingest-status-labels.js"></script>

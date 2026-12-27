@@ -13,6 +13,8 @@ from . import base
 # 索引の設定（`_mapping`）と、Pass2 の終わりの「詰める」（`_compact_building`）の 2 つで効かせる
 _ES_TRANSLOG_FLUSH_SIZE = "256mb"
 _ES_MERGE_SEGMENTS_PER_TIER = 4
+# 検索・絞り込み・集計に使わず、当たった後に `_source` から読むだけの欄。転置索引と列の写しを作らない
+_STORED_ONLY = {"type": "keyword", "index": False, "doc_values": False}
 
 
 def _mapping(dim, analyzer: str, emeta=None) -> dict:
@@ -33,12 +35,12 @@ def _mapping(dim, analyzer: str, emeta=None) -> dict:
         # `locator` は citation 由来の原本位置で、形が種別ごとに変わるため `enabled:false`（_source には残るが検索対象にしない）
         "chunk_id": {"type": "keyword"},
         "locator": {"type": "object", "enabled": False},
-        # 隣接キー（rag チャンクのみ）: 前後チャンク・所属領域（`parent_id`＝親返しが読む）・レコード識別子・見出し経路。全て keyword
-        "previous_chunk_id": {"type": "keyword"},
-        "next_chunk_id": {"type": "keyword"},
+        # 隣接キー（rag チャンクのみ）: 前後チャンク・所属領域（`parent_id`＝親返しが読む）・レコード識別子・見出し経路。検索に使うのは `parent_id` だけ
+        "previous_chunk_id": dict(_STORED_ONLY),
+        "next_chunk_id": dict(_STORED_ONLY),
         "parent_id": {"type": "keyword"},
-        "logical_record_id": {"type": "keyword"},
-        "section_path": {"type": "keyword"},
+        "logical_record_id": dict(_STORED_ONLY),
+        "section_path": dict(_STORED_ONLY),
         # 構造の欄（rag チャンクのみ）: 識別子の完全一致（`es_search` の `exact`）と、record・領域の文脈を引く欄。
         # `identifier_values`＝チャンクに出る識別子の全役割、`record_identity_values`＝そのレコードが定義している識別子、
         # `labels`＝レコードに同居する日本語の値（項目名など）、`region_context`＝所属領域の見出し・シート名
@@ -56,7 +58,7 @@ def _mapping(dim, analyzer: str, emeta=None) -> dict:
         "row_group": {"type": "object", "enabled": False},
         # まとまりの構成行（設計: docs/design/rag.md「表の行・本文のまとまり」）: 先頭以外の行＝先頭の chunk_id、先頭＝構成行の識別子の集合（kNN の exact が引く）と
         # 行ごとの内訳（当たった行へ戻す表示用・検索の対象にしない）。`record_identity_values` には他の行の識別子を混ぜない
-        "row_group_head_chunk_id": {"type": "keyword"},
+        "row_group_head_chunk_id": dict(_STORED_ONLY),
         "row_group_identifier_values": {"type": "keyword"},
         "row_group_identifier_rows": {"type": "object", "enabled": False},
     }
@@ -65,7 +67,8 @@ def _mapping(dim, analyzer: str, emeta=None) -> dict:
                               "similarity": "cosine"}
     # `index_world()` は新しい物理索引を作って全件入れ、最後にエイリアスを付け替える。作成時は背景 refresh を止め（`-1`）、
     # 最終バッチ（`refresh=true`・`_StreamingBulkSender.finish()`）で一度だけ refresh して全件を可視化し、通常値へ戻す（`_restore_refresh_interval`）
-    m = {"settings": {"index": {"refresh_interval": "-1"}}, "mappings": {"properties": props}}
+    # `codec` は本文などの写し（`_source` と ES が復旧用に持つ写し）を強く縮める。転置索引とベクトルは変わらない
+    m = {"settings": {"index": {"refresh_interval": "-1", "codec": "best_compression"}}, "mappings": {"properties": props}}
     if dim:
         m["mappings"]["_source"] = {"excludes": ["embedding"]}  # ベクトルは原本の写しに持たない（kNN は索引側で動く・再利用は埋め込みキャッシュから）
         # 取り込み中に flush を増やしてマージを細かく起こし、ES が持ち続けるベクトルの写し（recovery source）を取り込み中に捨てさせる
@@ -204,17 +207,42 @@ def _index_kind(world: str) -> str | None:
     return "index" if base._index(world) in names else "none"
 
 
-def _es_free_bytes() -> int | None:
+def _es_free_bytes(*, recheck: bool = True) -> int | None:
     """ES のデータ置き場の空き（`/_nodes/stats/fs` の available・ノードが複数なら最も少ないもの）。取れなければ None。"""
-    try:
-        res = base._req("GET", "/_nodes/stats/fs")
-    except Exception:
-        return None
+    from ..ingest import background
+
+    for attempt in (1, 2):
+        try:
+            res = base._req("GET", "/_nodes/stats/fs", timeout=5) if attempt == 2 else base._req("GET", "/_nodes/stats/fs")
+        except Exception as exc:
+            reason = f"http_{exc.code}" if isinstance(exc, urllib.error.HTTPError) else type(exc).__name__
+            retryable = exc.code in (429, 502, 503, 504) if isinstance(exc, urllib.error.HTTPError) else base.unconfirmable(exc)
+        else:
+            free = _available_bytes(res)
+            if free is not None:
+                return free
+            reason, retryable = "incomplete_response", True
+        if not recheck:
+            return None
+        base._log.warning("es_index: ES の空きの確認に失敗しました（%d 回目・%s）", attempt, reason)
+        if attempt == 2 or not retryable or not (background.in_run() or background.in_followup()):
+            break
+        background.raise_if_stop_requested()
+    return None
+
+
+def _available_bytes(res) -> int | None:
     nodes = res.get("nodes") if isinstance(res, dict) else None
-    vals = [((n.get("fs") or {}).get("total") or {}).get("available_in_bytes")
-            for n in (nodes.values() if isinstance(nodes, dict) else []) if isinstance(n, dict)]
-    vals = [v for v in vals if isinstance(v, int)]
-    return min(vals) if vals else None
+    if not isinstance(nodes, dict) or not nodes:
+        return None
+    counts = res.get("_nodes", {})
+    if not isinstance(counts, dict) or counts.get("failed") or counts.get("total", len(nodes)) != len(nodes):
+        return None
+    try:
+        vals = [n["fs"]["total"]["available_in_bytes"] for n in nodes.values()]
+    except (KeyError, TypeError):
+        return None
+    return min(vals) if all(type(v) is int and v >= 0 for v in vals) else None
 
 
 def _store_bytes(names: list) -> int | None:

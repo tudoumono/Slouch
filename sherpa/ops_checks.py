@@ -40,6 +40,11 @@ def _conditions(settings):
     options = {key: settings.get(key) for key in ("model_catalog", "codex_image_input", "openai_api_version",
                "openai_auth_header", "embed_request_timeout_s", "search_embed_timeout_s", "embed_batch_size",
                "embed_parallel", "ai_registry", "openai_base_url", "ollama_url", "ollama_embed_url")}
+    for key in ("ollama_embed_dim", "infinity_embed_dim"):
+        if settings.get(key) is not None:
+            options[key] = settings[key]
+    if settings.get("infinity_embed_dim") is not None:
+        options["assigned_embed"] = (settings.get("ai_assignments") or {}).get("embed")
     if disabled := tool_env.disabled_names(settings):
         options[tool_env.DISABLED_KEY] = sorted(disabled)
     if marks := infinity_keys.marks(settings):
@@ -79,7 +84,7 @@ def catalog() -> list[dict]:
     from . import mcp_samples
     for cid, label in mcp_samples.LABELS.items():
         entries.append({"group": "機能別", "id": f"mcp.{cid}", "label": label, "path": "mcp",
-                        "may_charge": False, "temporary_write": True})
+                        "may_charge": cid == "sample_embed", "temporary_write": True})
     entries.append({"group": "機能別", "id": "worker.answer_loop", "path": "worker",
                     "label": "回答ワーカーの受付処理から返事を受け取る（AI の回答生成は対象外）",
                     "may_charge": False, "temporary_write": True})
@@ -114,7 +119,7 @@ def _group(path, ids, paid, uid, settings, run_settings):
         return [probe() if cid == "answer_loop" else ops_resources.worker_check(cid) for cid in ids]
     if path == "mcp":
         from . import mcp_samples, ops_search_checks
-        samples = [mcp_samples.run(cid, uid) for cid in ids if cid in mcp_samples.LABELS]
+        samples = [mcp_samples.run(cid, uid, paid) for cid in ids if cid in mcp_samples.LABELS]
         live = [cid for cid in ids if cid not in mcp_samples.LABELS]
         return samples + (ops_search_checks.run(live, paid, uid) if live else [])
     if path == "ingest":

@@ -82,20 +82,127 @@ function ruleGoto(path, isDir) {
 // それ以外の失敗（503・ネットワーク断等）も try/catch で拾って平文のエラー表示に倒す（スピナー放置を無くす）。
 const _NO_WORLD_MSG = 'まだ資料フォルダが登録されていません。「資料フォルダを登録」から追加してください。';
 
+// 復旧待ちは取り込みの途中で始まり、一覧の読み直しを伴わないので、状態を定期的に取り直して拾う。
+const _INFINITY_ACTIVE_MS = 10000, _INFINITY_IDLE_MS = 30000;
+let _infinityTimer = null, _infinitySeq = 0, _infinityHtml = '';
+const _followupSending = new Set();            // 再開の応答待ちの world。ボタンは取り直しで作り直されるため、要素の外で覚える
+let _worldsError = '';                         // `/worlds` を取得できなかった理由。空の一覧（未登録）と見分ける
+let _accessLost = false;
+
+function isAccessError(e) { return !!e && (e.status === 401 || e.status === 403); }
+
+// 表示中に管理者でなくなったとき: 取得済みの内容を消し、定期の取り直しも止める（再び使うには画面を開き直す）。
+function loseAccess() {
+  if (_accessLost) return;
+  _accessLost = true;
+  clearTimeout(_infinityTimer);
+  _infinitySeq++;
+  clearTimeout(_deadline);
+  if (_worker) _worker.terminate();
+  _worker = _matches = _pv = null;
+  _rules = new Map();
+  _runningWorldIds.clear();
+  _statusAlerts.clear();
+  _workerAlerts = [];
+  renderNoticeCenter();
+  const box = $('infinity-status');
+  if (box) showInfinityStatus(box, '');
+  closePrev();
+  closePicker();
+  $('rel-dialog').close();
+  // `#list` の行が消えると、`loadStat` の定期の取り直しも止まる。
+  for (const id of ['list', 'listmsg', 'listdisk', 'rowdiff', 'version', 'curpath', 'type', 'tree', 'rows', 'count', 'file-pages',
+    'build-list', 'eshits', 'pv-bar', 'pv-ents', 'pv-rels', 'rel-output', 'pbody']) $(id).replaceChildren();
+  document.dispatchEvent(new CustomEvent('publication-folder', { detail: undefined }));
+  $('main-content').style.display = 'none';
+  $('access-denied').style.display = 'block';
+}
+
+function followupRetryButtons(world) {
+  return [...$('infinity-status').querySelectorAll('[data-followup-retry]')].filter((b) => b.dataset.followupRetry === world);
+}
+
+function showInfinityStatus(box, html) {
+  if (html === _infinityHtml) return;          // 同じ内容で書き直すと、ボタンのフォーカスと読み上げが乱れる
+  _infinityHtml = html;
+  box.innerHTML = html;
+  box.hidden = !html;
+  for (const world of _followupSending) followupRetryButtons(world).forEach((b) => { b.disabled = true; });
+}
+
+async function loadInfinityStatus(world) {
+  const box = $('infinity-status');
+  if (!box || _accessLost) return;
+  clearTimeout(_infinityTimer);
+  const seq = ++_infinitySeq;
+  if (!world) { showInfinityStatus(box, ''); return; }
+  let wait = _INFINITY_IDLE_MS;
+  if (!document.hidden) {
+    let html;
+    try {
+      const s = await (_statusInFlight.get(world) || getJSON(`/worlds/${encodeURIComponent(world)}/status`));
+      html = infinityRecoveryHtml(s.ingest_recovery) + ocrFollowupHtml(s.ocr_followup, world);
+      if (s.ingest_active || s.ingest_recovery?.state === 'waiting' || Number(s.ocr_followup?.pending) > 0) wait = _INFINITY_ACTIVE_MS;
+    } catch (e) {
+      if (isAccessError(e)) { loseAccess(); return; }
+      html = `<div class="danger">復旧と追加埋め込みの状態を取得できません: ${esc(e.message)}</div>`;
+    }
+    if (seq !== _infinitySeq) return;
+    showInfinityStatus(box, html);
+  }
+  _infinityTimer = setTimeout(() => loadInfinityStatus(world), wait);
+}
+
+async function retryOcrFollowup(btn) {
+  const world = btn.dataset.followupRetry;
+  const selected = () => world === $('version').value;
+  // フォルダを切り替えた直後は、新しい状態が届くまで前のフォルダのボタンが残る。
+  if (_followupSending.has(world) || !selected()) return;
+  // 画面に出る理由は 1 つだけで、結果の分からない資料が隠れていることがあるため、理由によらず再送の注意を出す。
+  if (!confirm('OCR で読めた文字を埋め込みの接続先へ送ります。接続先によっては料金がかかります。\n\n'
+    + '止まっている資料には、すでに接続先へ送った可能性のあるものが含まれることがあります。再開すると同じ資料を再送し、二重に課金される可能性があります。\n\n'
+    + '再開しますか？')) return;
+  _followupSending.add(world);
+  btn.disabled = true;
+  const where = () => (selected() ? '' : '別の資料フォルダ: ');
+  try {
+    const d = await api('POST', `/worlds/${encodeURIComponent(world)}/ocr-followup/retry`);
+    _statusInFlight.delete(world);   // 再開前に始まった応答へ相乗りすると、再開前の件数に戻る
+    $('listmsg').textContent = where() + (d.resumed > 0 ? `追加埋め込みを ${d.resumed} 件再開しました。` : '再開できる追加埋め込みはありませんでした。');
+    if (selected()) await loadInfinityStatus(world);   // 別フォルダの表示中に取り直すと、その状態を上書きする
+  } catch (e) {
+    if (isAccessError(e)) { loseAccess(); return; }
+    $('listmsg').innerHTML = `<span class="danger">${where()}再開できません: ${esc(e.message)}</span>`;
+  } finally {
+    _followupSending.delete(world);
+    followupRetryButtons(world).forEach((b) => { b.disabled = false; });
+  }
+}
+
+$('infinity-status')?.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-followup-retry]');
+  if (btn) retryOcrFollowup(btn);
+});
+
 async function load() {
+  if (_accessLost) return;
   const world = $('version').value;
+  loadInfinityStatus(world);
   if (!world) {
+    const msg = _worldsError ? `資料フォルダを確認できません: ${_worldsError}` : _NO_WORLD_MSG;
     _pv = null;
     $('type').innerHTML = '<option value="">すべて</option>';
-    $('tree').innerHTML = `<div class="empty">${esc(_NO_WORLD_MSG)}</div>`;
-    $('rows').innerHTML = `<tr><td colspan="5"><div class="empty">${esc(_NO_WORLD_MSG)}</div></td></tr>`;
+    $('tree').innerHTML = `<div class="empty">${esc(msg)}</div>`;
+    $('rows').innerHTML = `<tr><td colspan="5"><div class="empty">${esc(msg)}</div></td></tr>`;
     $('count').textContent = '';
     return;
   }
   $('tree').innerHTML = _LOADING_INLINE;
   $('rows').innerHTML = `<tr><td colspan="5">${_LOADING_INLINE}</td></tr>`;
   try {
-    _pv = await getJSON(`/ingest/preview?world=${encodeURIComponent(world)}`);
+    const pv = await getJSON(`/ingest/preview?world=${encodeURIComponent(world)}`);
+    if (_accessLost) return;
+    _pv = pv;
     _rules = rulesMap(_pv.path_rules);
     const types = [...new Set(_pv.documents.map((d) => d.doctype))].sort();
     $('type').innerHTML = '<option value="">すべて</option>' + types.map((t) => `<option>${esc(t)}</option>`).join('');
@@ -103,6 +210,7 @@ async function load() {
     searchNames();
     renderBuilds();
   } catch (e) {
+    if (isAccessError(e)) { loseAccess(); return; }
     _pv = null;
     $('tree').innerHTML = `<div class="danger">取り込み状況を取得できません: ${esc(e.message)}</div>`;
     $('rows').innerHTML = `<tr><td colspan="5"><div class="danger">取り込み状況を取得できません: ${esc(e.message)}</div></td></tr>`;

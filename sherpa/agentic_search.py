@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from . import llm, stop_kind; from .es import base
 from . import tools_pref as tools_pref_mod
 # 呼び出し元（`agentic_search.MAX_HITS` 等）が参照する読み取り部品の名前。
-from .parts.read.kb_tools import base as _kb_base, doc_paths as _kb_doc_paths  # 再公開（api・chat_service・mcp_server・providers が `agentic_search.X` で参照）
+from .parts.read.kb_tools import base as _kb_base, derived_view as _kb_derived_view, doc_paths as _kb_doc_paths  # 再公開（api・chat_service・mcp_server・providers が `agentic_search.X` で参照）
 MAX_HITS, MAX_HITS_ABS_MAX, READ_WINDOW, TOOL_RESULT_MAX_BYTES = _kb_base.MAX_HITS, _kb_base.MAX_HITS_ABS_MAX, _kb_base.READ_WINDOW, _kb_base.TOOL_RESULT_MAX_BYTES
 _redact, _clip_utf8_bytes, GRAPH_REINGEST_ERROR_CODE = _kb_base._redact, _kb_base._clip_utf8_bytes, _kb_base.GRAPH_REINGEST_ERROR_CODE
 _READ_INVALID_ARGS_ERROR_CODE, verify_doc_exists = _kb_base._READ_INVALID_ARGS_ERROR_CODE, _kb_doc_paths.verify_doc_exists
@@ -124,7 +124,8 @@ _PARAMS_READ_DOC = {"type": "object", "properties": {
     "start_line": {"type": "integer",
                   "description": "読み始める行（既定1）"},
     "start_char": {"type": "integer",
-                  "description": "start_line の行の中の読み始める文字位置（既定0）"}},
+                  "description": "start_line の行の中の読み始める文字位置（既定0）"},
+    "derived_view": _kb_derived_view.prop("read_doc")},
     "required": ["doc_id"]}
 _PARAMS_OUTLINE = {"type": "object", "properties": {
     "doc_id": {"type": "string", "description": "list_docs の rel_path または検索結果の doc_id（フォルダを含む相対パスをそのまま使用）"}},

@@ -20,6 +20,7 @@ import re
 import shutil
 import tempfile
 import threading
+import unicodedata
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -205,12 +206,53 @@ def _frozen_world(tmp: Path) -> Path:
     return wd
 
 
+def _has_non_nfc_name(root: Path) -> bool:
+    return any(not unicodedata.is_normalized("NFC", n) for _, dirs, files in os.walk(root) for n in (*dirs, *files))
+
+
+def _copy_with_nfc_names(src: Path, dst: Path) -> None:
+    """中身は変えず、名前だけ NFC にして写す。NFC にすると同名になる項目は、排他的な作成が `FileExistsError` にする。"""
+    dst.mkdir()
+    with os.scandir(src) as it:
+        entries = sorted(it, key=lambda e: e.name)
+    for e in entries:
+        target = dst / unicodedata.normalize("NFC", e.name)
+        if e.is_symlink():
+            raise RuntimeError(f"fixture に symlink がある: {e.path}")
+        if e.is_dir(follow_symlinks=False):
+            _copy_with_nfc_names(Path(e.path), target)
+        elif e.is_file(follow_symlinks=False):
+            with open(e.path, "rb") as r, open(target, "xb") as w:
+                shutil.copyfileobj(r, w)
+            shutil.copystat(e.path, target)
+        else:
+            raise RuntimeError(f"fixture に通常のファイルでないものがある: {e.path}")
+    shutil.copystat(src, dst)
+
+
+def _fixture_world(case: str, tmp: Path) -> Path:
+    """fixture の資料フォルダを返す。実体の名前に非 NFC があるときだけ、NFC の名前の写しを `tmp` に作って返す。
+
+    期待値は NFC の名前の入力で作られているので、前提の入力を揃える。製品の出力は正規化しない
+    （出力側で揃えると、製品が名前を変えてしまう不具合まで消えるため）。
+    """
+    src = CORPUS / case
+    if not _has_non_nfc_name(src):
+        return src
+    dst = tmp / "nfc-fixture" / case
+    dst.parent.mkdir(exist_ok=True)
+    _copy_with_nfc_names(src, dst)
+    if _has_non_nfc_name(dst):   # 名前を NFD に変えて保存するファイルシステム（HFS+）では前提を満たせない
+        raise RuntimeError(f"NFC の名前で保存できない一時領域: {dst}")
+    return dst
+
+
 @contextlib.contextmanager
 def environment(case: str, mode: str, tmp: Path):
     """偽の ES・埋め込み・資料フォルダ・派生の置き場を整える。`(es, world)` を返す。"""
     from sherpa import embeddings, worlds
     from sherpa.ingest import background  # noqa: F401  # 取り込みの区切りの確認を先に読み込んでおく
-    wd = _frozen_world(tmp) if case == FROZEN_WORLD else CORPUS / case
+    wd = _frozen_world(tmp) if case == FROZEN_WORLD else _fixture_world(case, tmp)
     es = FakeEs()
     env = {"ES_URL": ES_BASE, "SHERPA_DERIVED_DIR": str(tmp / "derived"), "SHERPA_USE_FIXTURES": "1",
            "SHERPA_OBSERVATION_DIR": str(tmp / "observations")}

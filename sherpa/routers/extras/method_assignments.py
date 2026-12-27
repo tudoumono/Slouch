@@ -6,7 +6,7 @@ import json
 
 from fastapi import HTTPException
 
-from sherpa import ai_targets, chat_methods, infinity_keys, model_catalog, model_diagnostics, store
+from sherpa import ai_targets, chat_methods, infinity_checks, infinity_keys, model_catalog, model_diagnostics, store
 
 _ACTION = "admin.model.check"
 
@@ -71,6 +71,11 @@ def _signature(system, addr, model):
     if kind:  # 同じ URL・同名の Ollama の確認結果と分ける。種別の無い接続先の署名は変えない
         features.append(kind)
     conditions = [target, features, system.get("codex_image_input"), system.get("embed_dim")]
+    if model.get("embed") and addr != "cloud":
+        dim = (infinity_checks.requested_dimension(system, addr, model["name"])
+               if kind == "infinity" else system.get("ollama_embed_dim"))
+        if dim is not None:
+            conditions.append(dim)
     if mark := infinity_keys.marks(system).get(addr):  # 鍵を入れ替えたら、前の鍵での確認結果を使わない
         conditions.append(mark)
     return hashlib.sha256(json.dumps(conditions, sort_keys=True).encode()).hexdigest()

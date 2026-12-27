@@ -10,10 +10,10 @@ from pathlib import Path
 
 from .. import embedding_choice
 from .. import corpus_docs, embeddings, es_publish, worlds
-from ..ingest import importance, substage
+from ..ingest import importance, recovery_context, substage
 from ..store import es_marks, replace_rows
 from ..store.replace_rows import ReplaceRow
-from . import base, indices, freshness, build, bulk, doc_replace, doc_marks, rag_chunks, embed_fill, checkpoints, missing_vectors
+from . import base, indices, freshness, build, bulk, doc_replace, doc_marks, rag_chunks, embed_cache, embed_fill, checkpoints, missing_vectors, ocr_carry
 
 # 全体の作り直しへ戻す境目（設計: docs/design/rag.md「ES の部分更新」の表。分母と式もそこに書く）
 CHANGED_DOCS_MAX = 0.10       # 入れ替える文書（増えた＋変わった＋消えた＋ベクトルを取り直す rel）÷ 公開中の索引の文書（控えの rel）
@@ -21,6 +21,8 @@ DELETED_CHUNKS_MAX = 0.25     # 公開中の索引の docs.deleted ÷（docs.cou
 PARTIAL_FAILURES_MAX = 2      # 部分更新が続けて失敗した回数
 UNREACHABLE = "es_unreachable"   # 道を決める間に ES の状態を確かめられなかった（5xx・時間切れ・接続の失敗・索引が無い以外の 404）ときの失敗の名前
 RESOURCE_ERRORS = frozenset({bulk.OVERLOADED, "memory_short", "insufficient_space", UNREACHABLE})   # 資源の不足・ES を確かめられなかったことによる失敗（全体へ移らず、続けて失敗した回数にも数えない）
+# 埋め込みを取れなかった失敗は、全体を作り直しても直らず、全件を送り直しうるだけなので、続けて失敗した回数に数えない
+_NOT_COUNTED = RESOURCE_ERRORS | {"embedding_incomplete"}
 
 
 def threshold_reason(*, changed: int, published: int, deleted: int, live: int, failures: int) -> str | None:
@@ -37,7 +39,8 @@ def threshold_reason(*, changed: int, published: int, deleted: int, live: int, f
 @dataclass
 class _Decision:
     """道の決め方の結果。`current` は今の文書 `{rel: (印, 文書)}`、`changed` は増えた・変わった rel、`removed` は消えた rel、
-    `resend` は変わっていないが前に取れなかったベクトルを取り直す rel。"""
+    `resend` は変わっていないが前に取れなかったベクトルを取り直す rel、`ocr_only` は今の文書にも控えにも無く、索引に OCR の断片だけがある rel のうち、断片を消すもの（今の原本のものと確かめられた断片は残す）、
+    `ocr_stale` は印は同じだが、索引の OCR の断片が今の原本のものと確かめられない rel。"""
     mode: str = "full"
     reason: str | None = None
     marks: es_marks.MarkSet | None = None
@@ -48,6 +51,8 @@ class _Decision:
     changed: list = field(default_factory=list)
     removed: list = field(default_factory=list)
     resend: list = field(default_factory=list)
+    ocr_only: list = field(default_factory=list)
+    ocr_stale: list = field(default_factory=list)
 
     def full(self, reason: str) -> _Decision:
         self.mode, self.reason = "full", reason
@@ -67,6 +72,8 @@ class _Decision:
             out["published"] = len(self.marks.docs)
         if (self.mode == "partial" or self.reason == "changed_docs") and self.resend:
             out["resend"] = len(self.resend)
+        if self.mode == "partial" and self.ocr_stale:
+            out["ocr_stale"] = len(self.ocr_stale)
         return out
 
 
@@ -106,11 +113,32 @@ def _missing_vector_rels(idx: str) -> set:
     return rels
 
 
+def _sendable_gap_rels(world: str, idx: str, ec: dict) -> set:
+    """`_missing_vector_rels` から、今の実行で個別に拒まれたと確かめた断片しか欠けていない文書を除いたもの。
+    除かないと、この実行ではもう送り直さない文書まで、入れ替える割合に数えてしまう。"""
+    rels: set = set()
+
+    def page(hits: list) -> bool:
+        for h in hits:
+            src = h.get("_source") or {}
+            text = src.get("vector_text") or src.get("text")
+            if not isinstance(text, str) or not embed_fill.is_isolated(world, ec, embed_cache._chunk_key(ec, text)):
+                rels.add(src.get("doc_id"))
+        return False
+
+    doc_replace._scroll_each(idx, missing_vectors._MISSING_QUERY, ["doc_id", "text", "vector_text"], page)
+    rels.discard(None)
+    return rels
+
+
 def _decide(world: str, content_sig: str, row: ReplaceRow) -> _Decision:
     """部分更新で入れてよいか決める。
     ① 控えがある ② 前の回の残りを片付け、控えの索引が公開中の索引（別名の先 1 つ）と同じ ③ 版の印・設定の値・埋め込みの接続先・件数が同じ
     ④ 続けて失敗した回数と削除済みの断片の割合が境目の内 ⑤ 今の文書の印を控えと比べ、変わった文書の割合が境目の内
     ⑥ ベクトルを取り直す文書を足しても、入れ替える文書の割合が境目の内
+    最後に、OCR の断片だけを持つ文書のうち、原本が消えた・変わった・対象から外れたものを索引から拾う（控えの文書数に入っていないので、割合には数えない）。
+    印は同じで OCR だけが古い文書も拾う（本文は変わっておらず、画像の差し替えだけで全体の作り直しへ移らないよう、割合には数えない）。
+    断片を消すだけの文書に、原本が消えたと確かめられないものがあれば、全体の作り直しへも移らず見送る（見えないだけの文書を検索から落とさない）。
     """
     dec = _Decision()
     if not base.available():
@@ -142,6 +170,7 @@ def _decide(world: str, content_sig: str, row: ReplaceRow) -> _Decision:
     dec.ec, err = es_publish.update_embed_target(ec, meta)
     if err:
         return dec.full(f"version:{err}")
+    dec.ec = recovery_context.attach(world, dec.ec)
     n, stats = indices.count(world, dec.src), indices.doc_stats(dec.src)
     if n is None:
         return dec.defer("count_unreadable")
@@ -157,12 +186,15 @@ def _decide(world: str, content_sig: str, row: ReplaceRow) -> _Decision:
     old = dec.marks.docs
     dec.changed = sorted(r for r, (m, _d) in dec.current.items() if r not in old or old[r].mark != m)
     dec.removed = sorted(set(old) - set(dec.current))
+    if ocr_carry.unconfirmed(world, dec.removed):
+        return _defer_unseen(world, dec)
     if reason := threshold_reason(changed=len(dec.changed) + len(dec.removed), published=published,
                                   deleted=stats[1], live=stats[0], failures=dec.marks.failures):
         return dec.full(reason)
     if dec.ec is not None and not embedding_choice.deferred():
         try:
-            missing = _missing_vector_rels(dec.src)
+            missing = (_sendable_gap_rels(world, dec.src, dec.ec) if embed_fill.any_isolated(world)
+                       else _missing_vector_rels(dec.src))
         except Exception:
             base._log.warning("es_index: ベクトルの無い断片を調べられませんでした（更新を見送ります）: world=%s", world, exc_info=True)
             return dec.defer("missing_scan_failed")
@@ -170,15 +202,34 @@ def _decide(world: str, content_sig: str, row: ReplaceRow) -> _Decision:
         if reason := threshold_reason(changed=len(dec.changed) + len(dec.removed) + len(dec.resend), published=published,
                                       deleted=stats[1], live=stats[0], failures=dec.marks.failures):
             return dec.full(reason)
+    try:
+        ocr = ocr_carry.survey(world, dec.src, known=set(dec.current) | set(old),
+                               checked=set(dec.current) - {*dec.changed, *dec.resend}, res_map=dec.res_map)
+    except Exception:
+        base._log.warning("es_index: 索引の OCR の断片を調べられませんでした（更新を見送ります）: world=%s", world, exc_info=True)
+        return dec.defer("ocr_scan_failed")
+    if ocr.unseen:
+        return _defer_unseen(world, dec)
+    dec.ocr_only, dec.ocr_stale = ocr.drop, ocr.stale
     dec.mode = "partial"
     return dec
 
 
+def _defer_unseen(world: str, dec: _Decision) -> _Decision:
+    base._log.warning("es_index: 原本が消えたのか見えないだけなのか確かめられませんでした（更新を見送ります）: world=%s", world)
+    return dec.defer("source_unconfirmed")
+
+
 def _plan_of(world: str, dec: _Decision, progress) -> doc_replace._Plan:
-    """入れ替える文書（増えた・変わった・ベクトルを取り直す文書は列挙済みの文書から読み、消えた文書は古い断片を消すだけ）の計画。"""
+    """入れ替える文書（増えた・変わった・ベクトルを取り直す・OCR が古い文書は列挙済みの文書から読み、消えた文書は古い断片を消すだけ）の計画。
+    OCR だけの文書は、今の原本のものと確かめられなかった断片だけを消す（変わっていない文書は計画に入れず、複製の中の断片と後追いの済みの行を
+    そのまま残す）。原本が残っていれば、全体の作り直しと同じく後追いが公開済みの OCR の結果とキャッシュのベクトルから入れ直す（`ocr_carry`）。
+    """
     wd = Path(worlds.world_dir(world) or ".")
-    docs = [doc_replace._DocPlan(rel, wd / rel, d=dec.current[rel][1]) for rel in sorted({*dec.changed, *dec.resend})]
-    docs += [doc_replace._DocPlan(rel, wd / rel, removed=True) for rel in dec.removed]
+    gaps = set(dec.resend)
+    docs = [doc_replace._DocPlan(rel, wd / rel, d=dec.current[rel][1], known_gap=rel in gaps)
+            for rel in sorted({*dec.changed, *gaps, *dec.ocr_stale})]
+    docs += [doc_replace._DocPlan(rel, wd / rel, removed=True) for rel in [*dec.removed, *dec.ocr_only]]
     return doc_replace._Plan(docs=docs, res_map=dec.res_map, whole=True, progress=progress, guard=embed_fill._EmbedGuard(world))
 
 
@@ -210,9 +261,9 @@ def _run_partial(world: str, dec: _Decision, content_sig: str, progress, row: Re
     plan = _plan_of(world, dec, progress)
     es_publish.set_write_block(dec.src, False)
     size = indices._store_bytes([dec.src])
-    share = len(plan.docs) / max(len(dec.marks.docs), 1)
+    share = (len(plan.docs) - len(dec.ocr_only)) / max(len(dec.marks.docs), 1)   # OCR だけの文書は消すだけで、控えの文書数にも入っていない
     extra = math.ceil(size * share * es_publish.ES_PEAK_FACTOR) if size else 0
-    if err := checkpoints._replace_space_point(world, size, embedding=dec.ec is not None, extra=extra):
+    if err := checkpoints._replace_space_point(world, size, embedding=False, extra=extra):
         return _failed(err, _embed_run(dec, plan))
     substage.begin("es_bulk", "全文索引の変わった文書を入れ替えています", total=len(plan.docs), logger=base._embed_log,
                    note=checkpoints._free_space_note(world))
@@ -226,6 +277,7 @@ def _publish_partial(world: str, new_idx: str, dec: _Decision, plan: doc_replace
     """⑤ 別名を複製へ付け替える ⑥ 片付けと控えの書き直しをして結果を返す。"""
     substage.begin("es_swap", "全文索引を確定し、付け替えています", logger=base._embed_log)
     try:
+        doc_replace._mark_ocr(world, new_idx, plan)
         if err := doc_replace._swap_in(world, new_idx, row):
             return _failed(err, _embed_run(dec, plan))
         doc_replace._tidy_after_swap(world, new_idx, dec.ec, plan)
@@ -258,6 +310,8 @@ def _result(world: str, idx: str, dec: _Decision, plan: doc_replace._Plan) -> di
         out["rag_degraded_by_reason"] = by_reason
     if missing:
         out["vectors_missing"] = missing
+    if plan.missing and not embedding_choice.deferred():
+        out["embed_partial_failure"] = True   # この更新で、個別に拒まれた断片を除いて公開した
     if dec.ec is not None and missing and not with_vec and not embedding_choice.deferred():
         out["embed_degraded"] = True
     if run.calls_made:
@@ -293,9 +347,9 @@ def _attempt(world: str, content_sig: str, progress, row: ReplaceRow) -> tuple:
 
 def update_world(world: str, *, content_sig: str, progress=None, row: ReplaceRow) -> dict:
     """資料フォルダの更新の ES の段。境目の内なら変わった文書だけを公開中の索引の複製の中で入れ替え、外なら全体を作り直す（`build.index_world`）。
-    返値は `build.index_world` と同じ形に、選んだ道 `update`（`{mode, reason?, changed?, published?, resend?}`）を足したもの。
+    返値は `build.index_world` と同じ形に、選んだ道 `update`（`{mode, reason?, changed?, published?, resend?, ocr_stale?}`）を足したもの。
     ① 道を決め、部分なら入れる（`_attempt`）② 全体なら作り直す。資源の不足（ES が 429 で断った・`MemoryError`）と、道を決める間に ES の状態を
-    確かめられなかったときは全体へ移らず、続けて失敗した回数にも数えない（空きの不足は `background.LowDiskStop` で止める）。それ以外の部分更新の失敗は回数を 1 つ進める。
+    確かめられなかったときは全体へ移らず、続けて失敗した回数にも数えない（空きの不足は `background.LowDiskStop` で止める）。埋め込みを取れなかった失敗も数えない（`_NOT_COUNTED`）。それ以外の部分更新の失敗は回数を 1 つ進める。
     設計: docs/design/rag.md「ES の部分更新」
     """
     res, held = build_world(world, content_sig=content_sig, progress=progress, row=row)
@@ -308,6 +362,7 @@ def build_world(world: str, *, content_sig: str, progress=None, row: ReplaceRow,
     `early`（先に送った分の数え・`embed_early`）は、全体の作り直しの結果に合算する。
     設計: docs/design/data.md「全体の取り込みの段の順と公開の窓」
     """
+    embed_fill.begin_run(world, inherit=early is not None)
     try:
         dec, res = _attempt(world, content_sig, progress, row)
         if res is None:
@@ -324,8 +379,8 @@ def build_world(world: str, *, content_sig: str, progress=None, row: ReplaceRow,
 
 
 def _noted(world: str, dec: _Decision, row: ReplaceRow, res: dict) -> dict:
-    """部分更新の結果に道を添える。資源の不足でない失敗なら、続けて失敗した回数を 1 つ進める。"""
-    if res.get("error") and res["error"] not in RESOURCE_ERRORS:
+    """部分更新の結果に道を添える。資源の不足でも埋め込みの失敗でもなければ、続けて失敗した回数を 1 つ進める。"""
+    if res.get("error") and res["error"] not in _NOT_COUNTED:
         try:
             es_marks.note_failure(world, dec.src, row=row)
         except Exception:

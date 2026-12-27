@@ -24,6 +24,16 @@ def list_worlds_with_interrupted_latest_run() -> list:
     return list(rows)
 
 
+def list_recent_run_requests(world, limit: int, *, before: int | None = None) -> list:
+    """新しい順の run を、依頼の引数（`payload`）も付けて `{id, status, op, payload, extraction_snapshot}` で返す。`before` があれば、その id より前だけ。"""
+    _ensure()
+    with _connect() as c:
+        return c.execute(
+            "SELECT id, status, op, payload, extraction_snapshot FROM ingest_runs "
+            "WHERE kb_id=%s AND version=%s AND (%s::bigint IS NULL OR id < %s::bigint) ORDER BY id DESC LIMIT %s",
+            (_KB_ID, world, before, before, limit)).fetchall()
+
+
 def get_run_mark(world, run_id) -> dict | None:
     """run 1 件の `id` と `status` だけを引く（履歴を読むほどでない「変わったか」の確認用）。無ければ None。"""
     _ensure()

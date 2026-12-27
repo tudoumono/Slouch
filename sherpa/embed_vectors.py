@@ -158,6 +158,49 @@ def is_valid_vector(vector: object, dimension: int) -> bool:
     return math.isfinite(norm_squared) and norm_squared > 0
 
 
+_QWEN_MRL = {
+    name: dimension
+    for size, dimension in (("0.6b", 1024), ("4b", 2560), ("8b", 4096))
+    for name in (f"qwen/qwen3-embedding-{size}", f"qwen3-embedding-{size}", f"qwen3-embedding:{size}")
+}
+
+
+class InvalidDimension(ValueError):
+    """送信前に判明した次元指定の誤り。"""
+
+
+def local_request(model: str, texts: list, requested_dim: int | None) -> tuple[dict, int | None]:
+    """送信する本文と応答に求める次元。既知の MRL モデルだけは常に全次元を取得する。"""
+    body = {"model": model, "input": texts}
+    if requested_dim is None:
+        return body, None
+    if type(requested_dim) is not int or requested_dim <= 0:
+        raise InvalidDimension("次元は 1 以上の整数で指定してください")
+    full = _QWEN_MRL.get(model.lower())
+    if full is not None:
+        if not 32 <= requested_dim <= full:
+            raise InvalidDimension(f"このモデルの次元は 32〜{full} で指定してください")
+        return body, full
+    body["dimensions"] = requested_dim
+    return body, requested_dim
+
+
+def local_vector(raw, raw_dim: int, requested_dim: int | None) -> array | None:
+    """全要素を float32 変換の前後で検証し、短縮時は先頭部分を L2 正規化する。"""
+    if not is_valid_vector(raw, raw_dim):
+        return None
+    vector = to_vector(raw)
+    if not is_valid_vector(vector, raw_dim):
+        return None
+    if requested_dim is None or requested_dim == raw_dim:
+        return vector
+    prefix = vector[:requested_dim]
+    norm = math.hypot(*prefix)
+    if not norm or len(prefix) != requested_dim:
+        return None
+    return to_vector(v / norm for v in prefix)
+
+
 def _mean_l2(vectors: list[list], dimension: int) -> list[float] | None:
     if not vectors or any(not is_valid_vector(vector, dimension) for vector in vectors):
         return None

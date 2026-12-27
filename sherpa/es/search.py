@@ -22,6 +22,13 @@ _SEARCH_EMBED_TIMEOUT_DEFAULT = 10.0
 _SEARCH_EMBED_TIMEOUT_MIN = 1.0
 _SEARCH_EMBED_TIMEOUT_MAX = 120.0
 
+# モデル ID → 質問の先頭に付ける指示文。付けないと、OCR の短い断片が正しい表より上に来る。資料側には付けないモデルなので、索引の作り直しは要らない。
+# 守ること: 別名・派生モデルを推測で足さない（指示文の要否と書式はモデルごとに違う）
+_QUERY_INSTRUCTIONS = {
+    "Qwen/Qwen3-Embedding-8B":
+        "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:",
+}
+
 # BM25 の対象欄と重み。本文 `text` が最も重く、見出し系（`labels`＝項目名など・`region_context`＝見出し・シート名）は控えめに足す。`tie_breaker` は複数欄に当たった文書をわずかに押し上げる
 _BM25_FIELDS = ("text", "labels", "region_context")
 _BM25_FIELD_BOOSTS = {"text": 1.0, "labels": 0.3, "region_context": 0.3}
@@ -55,13 +62,19 @@ def chunk_ids_for_parent(world: str, doc_id: str, parent_ids: list, *, limit: in
         return None
     if excluded and not excluded.isdisjoint(ancestor_scopes(doc_id)):
         return None
-    body = {"size": limit, "_source": ["chunk_id"],
+    # 本文の入れ物（`_source`・保存した欄）は開かず、列の値だけを読む（最大 5,000 件ぶんを展開しない）
+    body = {"size": limit, "_source": False, "stored_fields": "_none_", "docvalue_fields": ["chunk_id"],
             "query": {"bool": {"filter": [{"term": {"doc_id": doc_id}}, {"terms": {"parent_id": ids}}]}}}
     try:
         res, failed = reading.published_search(world, lambda: (_search_req(world, body), None))
         if failed:
             return None
-        chunks = [hit["_source"]["chunk_id"] for hit in res["hits"]["hits"]]
+        chunks = []
+        for hit in res["hits"]["hits"]:
+            values = hit["fields"]["chunk_id"]
+            if not isinstance(values, list) or len(values) != 1:
+                return None
+            chunks.append(values[0])
     except Exception as exc:
         base._log.warning("周辺の断片を取得できませんでした（%s）", _classify_query_exception(exc))
         return None
@@ -81,6 +94,12 @@ def _search_embed_timeout_s(system_settings: dict | None = None) -> float:
     return v if _SEARCH_EMBED_TIMEOUT_MIN <= v <= _SEARCH_EMBED_TIMEOUT_MAX else _SEARCH_EMBED_TIMEOUT_DEFAULT
 
 
+def _query_embed_text(q: str, model: str | None) -> str:
+    """質問の埋め込みに送る文。質問側に指示文が要るモデルだけ、先頭に 1 回付ける（モデル ID の完全一致で決め、接続先の種類では変えない）。"""
+    prefix = _QUERY_INSTRUCTIONS.get(model, "")
+    return q if q.startswith(prefix) else prefix + q
+
+
 def _embed_query(q: str, ec: dict, world: str):
     """検索の質問 1 件の埋め込み。総期限（`_search_embed_timeout_s`）内に取れなければ None。`es_priority.prioritized` の中では同じ質問を 1 回しか埋め込まない。"""
     context = mcp_context.current()
@@ -90,8 +109,9 @@ def _embed_query(q: str, ec: dict, world: str):
     if expected and expected != mcp_context.check_embed_id(ec):
         raise mcp_context.CheckEmbeddingBlocked("embedding_target_changed")
     infinity = ec.get("provider") == "infinity"
-    texts, ec = embed_keep.with_refs(q, ec) if infinity else ([q], ec)
-    vectors = es_priority.embed_memo(q, ec, world, lambda: embeddings.embed(texts, ec, world=world, deadline_s=ec.get("search_deadline_s", _search_embed_timeout_s())))
+    text = _query_embed_text(q, ec.get("model"))
+    texts, ec = embed_keep.with_refs(text, ec) if infinity else ([text], ec)
+    vectors = es_priority.embed_memo(text, ec, world,lambda: embeddings.embed(texts, ec, world=world, deadline_s=ec.get("search_deadline_s", _search_embed_timeout_s())))
     if infinity and vectors and not embed_keep.refs_match(ec.get("index_refs"), vectors[1:]):
         base._log.warning("es_index.search: 索引を作ったときと同じモデルと確かめられないため、意味検索を使いません（world=%s）", world)
         raise embed_keep.EmbedModelMismatch(world)
@@ -382,7 +402,16 @@ def search_knn_only(world: str, query: str, scope_paths=None, k: int = 20,
     # `cfg()` と `cloud_selected_but_unavailable()` を同じ system_settings スナップショットで呼ぶ（`search()` と同じ）
     sys_s = base._embed_system_settings_snapshot()
     meta, meta_failed = reading.index_meta_read(world)  # 次元は索引のメタを正にする（検索の経路で Ollama へ測りに行かない）
-    ec = embeddings.cfg(base._settings(settings), system_settings=sys_s, probe=False, index_dim=(meta or {}).get("dim"))
+    dim = (meta or {}).get("dim")
+    if mcp_context.current().get(mcp_context.CHECK_EMBED_ENV) and (meta or {}).get("sample_world") == world:
+        from ..publication import models
+        assigned = models.assigned_infinity(sys_s or {})
+    else:
+        assigned = None
+    if assigned:
+        ec = models.configured({"settings": assigned}, sys_s, None, probe=False, index_dim=dim)
+    else:
+        ec = embeddings.cfg(base._settings(settings), system_settings=sys_s, probe=False, index_dim=dim)
     if ec is None or ec.get("dim") is None:
         return [], es_publish.no_embedding_reason(ec, meta_failed, sys_s)
     if meta is None:

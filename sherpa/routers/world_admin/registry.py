@@ -7,7 +7,6 @@ from fastapi import HTTPException, Request
 
 from sherpa import disk_estimate, file_state, store, world_admin_service
 from sherpa.api_models import folders
-from sherpa.publication import updates
 
 from . import base, models, dispatch
 
@@ -41,11 +40,6 @@ def world_create(req: models.WorldReq, request: Request, defer_embedding: bool =
             raise base._world_admin_http_error(world_admin_service.WorldAdminConflictError(
                 "資料フォルダは1本だけ登録できます。"
                 "別のフォルダに変更する場合は、先に登録済みのフォルダを削除してください。"))
-        if defer_embedding:
-            try:
-                updates.refuse_deferred_register(store._read_system_settings_fresh())
-            except updates.RegisterRefused as exc:
-                raise HTTPException(409, str(exc)) from exc
         if req.world_id:
             if not base.valid_world(req.world_id):
                 raise HTTPException(422, "不正な識別子")
@@ -63,10 +57,14 @@ def world_create(req: models.WorldReq, request: Request, defer_embedding: bool =
     choice = {"embedding": "defer"} if defer_embedding else {}
     fp = base._fingerprint({"root": root, "label": display_label, "world_id": wid, **choice})
     # `world_id=wid`（受付時に確定した値）・`root=root`（canonical・再解決しない）を渡し、受付応答の判断に使った値と実際に登録される値を一致させる。
+    without_vectors = defer_embedding and not existing and disk_estimate.no_saved_vectors(wid)
     run_id, joined = dispatch._dispatch(wid, "register", fp, {"path": req.path, "label": req.label, "root": root, **choice},
                                extra_registry_keys=extra_registry_keys)
     if not joined:
-        disk_estimate.log_start("register", root, wid if existing else None)
+        if without_vectors:
+            disk_estimate.log_start("register", root, None, without_vectors=True)
+        else:
+            disk_estimate.log_start("register", root, wid if existing else None)
     return {"ok": True, "world_id": wid, "run_id": run_id, "joined": joined,
             "note": "既存の取り込みに合流しました。" if joined
                     else "受け付けました。状況は取り込み状況でご確認ください。"}
@@ -91,12 +89,16 @@ def world_disk_estimate(req: models.DiskEstimateReq, request: Request):
     """
     base._require_admin(base._current_user(request))
     wid = req.world_id
+    if req.fill_only and (not wid or req.defer_embedding or req.path):
+        raise HTTPException(422, "不足分の見積もりには登録済みの資料フォルダを指定してください。")
     if wid:
         if not base.valid_world(wid):
             raise HTTPException(422, "不正な識別子")
         row = store.get_world(wid)
         if not row:
             raise HTTPException(404, "資料フォルダが見つかりません")
+        if req.fill_only:
+            return disk_estimate.estimate_fill(wid)
         root = row["root_path"]
     else:
         try:
@@ -105,6 +107,13 @@ def world_disk_estimate(req: models.DiskEstimateReq, request: Request):
             raise base._world_admin_http_error(exc) from exc
         existing = store.world_by_root(root)
         wid = existing["world_id"] if existing else None
+    if req.defer_embedding and not wid:
+        try:
+            target = world_admin_service.generate_world_id(req.label or Path(root).name, root)
+        except world_admin_service.WorldAdminError as exc:
+            raise base._world_admin_http_error(exc) from exc
+        if disk_estimate.no_saved_vectors(target):
+            return disk_estimate.request_estimate(root, None, without_vectors=True)
     return disk_estimate.request_estimate(root, wid)
 
 

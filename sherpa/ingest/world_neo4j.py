@@ -339,7 +339,7 @@ def write_world(nodes, edges, world_id, uri, user, password, plugin_failures=Non
     written = False
     try:
         with driver.session() as s:
-            draft = _write_draft(s, nodes, edges, world_id, plugin_failures, unparsed_sources, build_report, step)
+            draft = _write_draft(s, nodes, edges, world_id, plugin_failures, unparsed_sources, build_report, step, uri=uri)
             written = True
             return draft
     finally:

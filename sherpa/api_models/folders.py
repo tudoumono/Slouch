@@ -244,7 +244,9 @@ class OcrRemaining(BaseModel):
 
 
 class WorldStatusResponse(IngestSummaryFields):
-    """資料フォルダの状況（GET /worlds/{wid}/status）。取り込み状況の全キーをフラットに展開する。`last_synced_at` は文字列。"""
+    """資料フォルダの状況（GET /worlds/{wid}/status）。取り込み状況の全キーをフラットに展開する。`last_synced_at` は文字列。
+    `ingest_recovery`＝Infinity の復旧待ち、`ocr_followup`＝OCR の追加埋め込み。どちらも `available=False` は取得の失敗（0 件ではない）。
+    """
     ok: bool
     source_reachable: bool
     world_id: str
@@ -253,6 +255,8 @@ class WorldStatusResponse(IngestSummaryFields):
     last_synced_at: str | None
     resolve_settings_pending: bool   # 資料の探し方の設定が、最後に作ったグラフにまだ反映されていない（「更新」で取り込み直す）
     ocr_remaining: OcrRemaining
+    ingest_recovery: dict[str, Any] | None = None
+    ocr_followup: dict[str, Any] | None = None
 
 
 class WorldDiffResponse(BaseModel):
@@ -283,10 +287,48 @@ class WorldIngestAcceptedResponse(BaseModel):
     note: str
 
 
+class ResumeOption(BaseModel):
+    """再開の条件 1 つの見積もり。バイト数は現在からの追加量、`margin_bytes` は安全余裕を引いた残り。分からない数値は None（0 ではない）。"""
+    rows: int
+    dim: int
+    inputs: int | None = None
+    reused: int | None = None
+    recompute: int | None = None
+    peak_bytes: int | None = None
+    final_bytes: int | None = None
+    free_bytes: int | None = None
+    margin_bytes: int | None = None
+    allowed: bool
+    warnings: list[str] = []
+
+
+class ResumePlanResponse(BaseModel):
+    """容量不足で止まった初回の取り込みを、条件を変えて再開するための確認（GET /worlds/{wid}/resume-plan）。
+    `eligible=False` のときは `reason` に理由を入れ、`token` は空、`options` は空にする。
+    `stage`/`processed`/`remaining` は止まった段とその段の件数（分からなければ None）。`rows`/`dim` は今の設定で、対象外で次元が分からないときだけ `dim` が None。
+    """
+    eligible: bool
+    reason: str
+    stage: str
+    processed: int | None
+    remaining: int | None
+    rows: int
+    dim: int | None
+    token: str
+    options: list[ResumeOption]
+
+
 class WorldRecountResponse(IngestSummaryFields):
     """件数の数え直し（POST /worlds/{wid}/recount）。資料を明示的に数えて記録を更新し、取り込み状況をフラットに展開して返す（同期）。"""
     ok: bool
     world_id: str
+
+
+class OcrFollowupRetryResponse(BaseModel):
+    """OCR の追加埋め込みの再開（POST /worlds/{wid}/ocr-followup/retry）。`resumed` は再開した件数。"""
+    ok: bool
+    world_id: str
+    resumed: int
 
 
 # ===== 範囲（sherpa/routers/impact.py::scopes） =====

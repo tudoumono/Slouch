@@ -49,7 +49,7 @@ def test_mapping_has_structure_fields():
     assert props["record_identity_values"] == {"type": "keyword"}
     assert props["labels"] == {"type": "text", "analyzer": "kuromoji"}
     assert props["region_context"] == {"type": "text", "analyzer": "kuromoji"}
-    assert props["section_path"] == {"type": "keyword"}
+    assert props["section_path"] == {"type": "keyword", "index": False, "doc_values": False}      # 返すだけの欄
     assert props["text"] == {"type": "text", "analyzer": "kuromoji"}        # 本文の欄は変えない
 
 

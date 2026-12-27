@@ -130,6 +130,6 @@ async function watchGraphRebuild(button, method = 'GET') {
   if (button.dataset.graphRebuild && !button.dataset.retry) {
     const row = button.closest('[data-wid]');
     button.graphReady = true;
-    if (row?.dataset) button.disabled = !!row.dataset.updating || !!row.querySelector('[data-source-recheck]');
+    if (row?.dataset) button.disabled = !!row.dataset.updating || !!row.dataset.sourceUnreachable || !!row.querySelector('[data-source-recheck]');
   }
 }

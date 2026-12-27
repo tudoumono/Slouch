@@ -3,7 +3,7 @@
 
 守ること: 文書の選別・断片・モデルの照合・送信・保存は、索引の作り直しと同じ関数を通す。索引・`live` 表・残す一覧には触れない。
 守ること: 送信の枠が空いているときだけ断片を読む（MD 化を待たせず、持つ断片を `Ahead` の上限までにする）。まだ送っていない分は索引の段が送る。
-守ること: 送って失敗した分は索引の段で送り直さない。接続先の障害と想定外の例外は `finish` で索引の段の失敗にする（索引を公開しない）。
+守ること: 送って失敗した分は索引の段で送り直さない。接続先の障害・全部が拒まれたまとまりの連続・想定外の例外は `finish` で索引の段の失敗にする（索引を公開しない）。
 """
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from collections import deque
 from pathlib import Path
 
 from .. import corpus_docs, embed_request, embedding_choice, embeddings, es_publish, worlds
-from ..ingest import background
+from ..ingest import background, recovery_context
 from . import base, build, checkpoints, doc_chunks, embed_ahead, embed_cache, embed_fill, embed_keep, indices, rag_chunks
 
 _MAX_DOCS = 1000   # 読み始めていない文書を控えておく数の上限（あふれた分は索引の段が送る）
@@ -22,14 +22,20 @@ _MAX_DOCS = 1000   # 読み始めていない文書を控えておく数の上�
 class EarlyEmbed:
     """`add` で MD 化の終わった文書を受け取り、`finish` で送った分をすべてキャッシュに入れる。途中でやめるときは `close`。"""
 
-    def __init__(self, world: str):
+    def __init__(self, world: str, manifest: dict | None = None, *, initial: bool = False):
+        self.estimate = es_publish.RebuildEstimate(world, manifest or {}, initial=initial)
         self._world = world
         self.run: build._EmbedRun | None = None   # 先に送った分の数え（送らない回は None）
         self._docs: deque = deque()
         self._chunks = None
         self._buf: list = []
         self._ahead: embed_ahead.Ahead | None = None
-        self._opened = self._halted = False
+        self._opened = False
+        # 初回は変換後に容量を確定してから送る。先行保存すると同じ分を再び空きに要求してしまう。
+        self._halted = initial
+        self._checked_cache = False
+        self._refusals = (0, 0, 0)   # 個別に拒まれた文を含むまとまりが続いた (回数, 拒まれた数, ベクトルのある数)
+        self._refused_mostly = False
         self._error: str | None = None
         self._exc: Exception | None = None
 
@@ -103,8 +109,17 @@ class EarlyEmbed:
         ec, abort, _keep = es_publish.resolve_embed_target(world, settings, system)
         if ec is None or abort:
             return
+        if self.estimate.manifest:
+            need = self.estimate.required(ec)
+            free = indices._es_free_bytes()
+            if free is None or free < need:
+                return
+        ec = recovery_context.attach(world, ec)
+        embed_fill.begin_run(world)
         self.run, self._guard = build._EmbedRun(ec), embed_fill._EmbedGuard(world)
-        self._ahead = embed_ahead.Ahead(world, self.run, self._guard, self._save, check_space=False)
+        # 宛先の確かめは MD 化のスレッドで行うので、そこでは回復を待たない（確かめられなければ、回復を待つ索引の段が全部送る）
+        self._ahead = embed_ahead.Ahead(world, self.run, self._guard, self._save, check_space=False,
+                                        wait_check=not recovery_context.active(ec))
 
     def _feed(self) -> None:
         checkpoints._stop_point()
@@ -157,12 +172,19 @@ class EarlyEmbed:
                     yield text
 
     def _low_space(self) -> bool:
+        if not self._checked_cache:
+            try:
+                self.estimate.check_embedding()
+            except background.LowDiskStop:
+                return True
+            self._checked_cache = True
         frees = (indices._es_free_bytes(), checkpoints._cache_free_bytes(self._world))
         return any(isinstance(f, int) and f < es_publish.MIN_FREE_BYTES for f in frees)
 
     def _save(self, buf: list, *, keys=None, cached=frozenset(), **ahead) -> bool:
         """応答をキャッシュに入れて数える。接続先の障害なら新しく送るのをやめる（送信済みのまとまりは受け取る）。"""
         run, started = self.run, time.monotonic()
+        hits = len(cached.intersection(keys or ()))
         # 処理待ちの束との重複は、先に送った束だけが受け持つ。
         sending = ahead.get("ahead")
         if sending is not None:
@@ -171,12 +193,24 @@ class EarlyEmbed:
             return True
         vectors, _reused, embedded = embed_fill._embed_fill(
             self._world, buf, run.ec, self._guard, stop_points=True, metrics=run.measure, rebuild=True,
-            keys=keys, cached=cached, **ahead)
+            keys=keys, cached=cached, hits=hits, **ahead)
         run.elapsed_ms += (time.monotonic() - started) * 1000
         run.calls_made = True
         run.consecutive = self._guard.consecutive
         run.embedded_total += embedded
         run.refused.difference_update(keys)
         run.refused.update(k for k, vector in zip(keys, vectors) if vector is None and k not in cached)
-        self._halted = self._halted or self._guard.gave_up or bool(run.measure.get("destination_failed"))
+        self._watch_refusals(sum(embed_fill.is_isolated(self._world, run.ec, k) for k in keys), embedded + hits)
+        if self._refused_mostly:   # `_guard` には立てない（送信済みのまとまりを受け取れなくなる）
+            run.consecutive = max(run.consecutive, embed_fill._EMBED_GIVE_UP_AFTER)
+        self._halted = (self._halted or self._refused_mostly or self._guard.gave_up
+                        or bool(run.measure.get("destination_failed")))
         return True
+
+    def _watch_refusals(self, refused: int, filled: int) -> None:
+        """拒まれた文を含むまとまりが続き、その過半が拒まれていれば、個別の入力のせいとみなさず、索引の段でも新しく送らせない。"""
+        groups, all_refused, all_filled = self._refusals
+        self._refusals = (groups + 1, all_refused + refused, all_filled + filled) if refused else (0, 0, 0)
+        groups, all_refused, all_filled = self._refusals
+        if groups >= embed_fill._EMBED_GIVE_UP_AFTER and all_refused > all_filled:
+            self._refused_mostly = True

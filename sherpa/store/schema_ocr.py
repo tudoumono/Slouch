@@ -145,4 +145,25 @@ OCR_SCHEMA = [
     )""",
     "CREATE INDEX IF NOT EXISTS ocr_worker_heartbeats_profile_seen "
     "ON ocr_worker_heartbeats(engine_profile_hash, last_seen_at DESC)",
+    # 公開した OCR を検索へ反映する後追いの進み具合。公開世代（検索データの id）ごとに持つため、公開先 A・B で共通の 1 つの表に置く。
+    """CREATE TABLE IF NOT EXISTS ocr_followups (
+        world TEXT NOT NULL,
+        generation TEXT NOT NULL,
+        source_rel_path TEXT NOT NULL,
+        source_content_hash TEXT NOT NULL,
+        publication_hash TEXT NOT NULL,
+        job TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending'
+            CHECK (status IN ('pending','running','waiting','held','manual','failed','done')),
+        reason TEXT NOT NULL DEFAULT '',
+        attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+        next_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        indexed INTEGER NOT NULL DEFAULT 0 CHECK (indexed >= 0),
+        bytes_added BIGINT NOT NULL DEFAULT 0 CHECK (bytes_added >= 0),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        PRIMARY KEY (world, generation, source_rel_path)
+    )""",
+    "CREATE INDEX IF NOT EXISTS ocr_followups_due ON ocr_followups(world, generation, next_at) "
+    "WHERE status IN ('pending','waiting')",
 ]

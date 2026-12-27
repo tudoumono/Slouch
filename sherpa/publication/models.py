@@ -14,11 +14,17 @@ def _target(system, url):
 def settings(world):
     """次回の作成に使う設定。Infinity の割り当てがあればそれを使う（次元は作成の直前に測るので、ここでは不明）。"""
     system = store._read_system_settings_fresh()
+    return assigned_infinity(system) or _current(world, system)
+
+
+def assigned_infinity(system):
+    """次回の取り込み用に割り当てた Infinity の設定。"""
     chosen = embed_infinity.assignment(system)
     if not chosen:
-        return _current(world, system)
+        return None
     url = chosen["connection"]
     return {"provider": embed_infinity.PROVIDER, "model": chosen["model"], "dimensions": None,
+            **embed_config.requested_dimension(system, "infinity"),
             "target": _target(system, url), "url": url, "build": _build(system)}
 
 
@@ -61,7 +67,8 @@ def _current(world, system):
     url = ec.get("url")
     if provider == "openai":
         provider = llm.openai_endpoint_kind(system)
-    return {"provider": provider, "model": ec.get("model"), "dimensions": ec.get("dim"),
+    return {"provider": provider, "model": ec.get("model"), "dimensions": ec.get("requested_dim") or ec.get("dim"),
+            **({"requested_dim": ec["requested_dim"]} if ec.get("requested_dim") else {}),
             "target": _target(system, url), "url": url, "build": _build(system)}
 
 
@@ -70,6 +77,8 @@ def existing(world, *, preview=False):
 
     system = store._read_system_settings_fresh()
     result = _current(world, system)
+    if result.pop("requested_dim", None):
+        result["dimensions"] = None
     if preview:
         if not (store.get_world(world) or {}).get("last_sig"):
             return result
@@ -98,7 +107,10 @@ def configured(record, system, user, *, probe, index_dim):
         return None
     model = saved["model"]
     dim = saved.get("dimensions") or index_dim
-    common = {"model": model, "parallel": embed_config.effective_embed_parallel(system),
+    requested = {"requested_dim": saved["requested_dim"]} if saved.get("requested_dim") else {}
+    if requested and dim and dim != requested["requested_dim"]:
+        return None
+    common = {**requested, "model": model, "parallel": embed_config.effective_embed_parallel(system),
               **embed_config._tuning(system)}
     if provider in ("ollama", embed_infinity.PROVIDER):
         if not url:
@@ -112,11 +124,11 @@ def configured(record, system, user, *, probe, index_dim):
             return None
     if provider == embed_infinity.PROVIDER:
         if not dim and probe:
-            dim = embed_infinity.dimension(url, model, timeout_s=embed_config.effective_embed_request_timeout(system))
+            dim = embed_infinity.dimension(url, model, timeout_s=embed_config.effective_embed_request_timeout(system), **requested)
         return dict(common, provider=provider, url=url, dim=dim)
     if provider == "ollama":
         actual = embed_config.ollama_embed_dim(url, model, probe=probe, index_dim=dim,
-                                              timeout_s=embed_config.effective_embed_request_timeout(system))
+                                              timeout_s=embed_config.effective_embed_request_timeout(system), **requested)
         if actual and dim and actual != dim:
             return None
         return dict(common, provider="ollama", url=url, dim=actual)

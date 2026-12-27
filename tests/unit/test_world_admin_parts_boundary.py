@@ -15,6 +15,7 @@ from pydantic import BaseModel
 
 from _fresh_import import run_script
 
+from sherpa import embed_config
 from sherpa.routers import world_admin
 
 pytestmark = pytest.mark.unit
@@ -22,21 +23,26 @@ pytestmark = pytest.mark.unit
 _DIR = pathlib.Path(world_admin.__file__).resolve().parent
 _MODULES = sorted(p.stem for p in _DIR.glob("*.py") if p.stem != "__init__")
 _ROUTERS = ("ingest_preview_router", "worlds_router", "ingest_runs_router")
-# 分ける前の 3 つのルーターのルートの並び（登録順）。
+# 3 つのルーターのルートの並び（登録順）。分ける前の並びの後ろに、再開の受付（`resume_plan`）の 2 つが続く。
 _ROUTES = {
     "ingest_preview_router": [("GET", "/ingest/preview"), ("GET", "/ingest/preview/graph")],
     "worlds_router": [
         ("GET", "/world-options"), ("GET", "/fs/list"), ("GET", "/worlds"), ("GET", "/worlds/{wid}/status"),
-        ("POST", "/worlds/{wid}/recount"), ("POST", "/worlds"), ("POST", "/worlds/diff"), ("POST", "/worlds/disk-estimate"),
+        ("POST", "/worlds/{wid}/recount"), ("POST", "/worlds/{wid}/ocr-followup/retry"),
+        ("POST", "/worlds"), ("POST", "/worlds/diff"), ("POST", "/worlds/disk-estimate"),
         ("POST", "/worlds/{wid}/file-state"), ("GET", "/worlds/{wid}/resolve-settings"),
         ("PUT", "/worlds/{wid}/resolve-settings"), ("POST", "/worlds/{wid}/rebind"), ("POST", "/worlds/{wid}/refresh"),
         ("POST", "/worlds/{wid}/rag_regenerate_rules"), ("POST", "/worlds/{wid}/reconvert"), ("DELETE", "/worlds/{wid}"),
         ("GET", "/worlds/{wid}/graph-rebuild"), ("POST", "/worlds/{wid}/graph-rebuild"),
         ("GET", "/worlds/{wid}/source-recheck"), ("POST", "/worlds/{wid}/source-recheck"),
+        ("GET", "/worlds/{wid}/resume-plan"), ("POST", "/worlds/{wid}/resume-plan"),
     ],
     "ingest_runs_router": [("POST", "/ingest/rerun"), ("GET", "/ingest/workers"), ("GET", "/ingest/runs")],
 }
 _BODIES = {("POST", "/worlds/{wid}/source-recheck"): {"token": "test"},
+           ("POST", "/worlds/{wid}/resume-plan"): {
+               "rows": embed_config.EMBED_TABLE_MAX_ROWS_MIN, "dim": embed_config.EMBED_DIM_MIN,
+               "token": "test", "confirm_cost": True},
            ("POST", "/worlds"): {"path": "/x"}, ("POST", "/worlds/diff"): {"path": "/x"},
            ("POST", "/worlds/disk-estimate"): {}, ("PUT", "/worlds/{wid}/resolve-settings"): {},
            ("POST", "/worlds/{wid}/rebind"): {"path": "/x"}, ("POST", "/worlds/{wid}/reconvert"): {"rel": "a"},
@@ -94,7 +100,10 @@ def test_top_level_names_have_exactly_one_home():
                 continue
             for name in names:
                 assert homes.setdefault(name, m) == m, f"{name} が {homes[name]} と {m} の両方で定義されている"
-    assert len(homes) == 69
+    assert {name for name, m in homes.items() if m == "resume_plan"} == {
+        "_registered_admin", "_unavailable", "world_resume_plan", "world_resume_start"}
+    assert homes.get("ResumePlanReq") == "models"
+    assert len(homes) == 83
     loaded = {m: _part(m) for m in _MODULES}
     for name, owner in homes.items():
         others = [m for m, module in loaded.items() if m != owner and name in vars(module)]
@@ -205,9 +214,9 @@ def test_type_hints_of_the_parts_resolve_at_runtime():
                 except Exception as e:
                     pytest.fail(f"{m}.{label}: {e!r}")
                 checked += 1
-    assert checked == 51   # 関数 44・クラス 7
+    assert checked == 61   # 関数 53・クラス 8
     models = _request_models()
-    assert len(models) == 7
+    assert len(models) == 8
     assert all(cls.__pydantic_complete__ for cls in models)
 
 

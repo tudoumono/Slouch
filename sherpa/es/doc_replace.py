@@ -9,10 +9,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .. import corpus_docs, embedding_choice, embeddings, es_publish, worlds
-from ..ingest import importance
+from ..ingest import importance, recovery_context
 from ..store import es_marks
 from ..store.replace_rows import ReplaceRow
-from . import base, indices, embed_ahead, embed_cache, embed_fill, embed_keep, rag_chunks, doc_chunks, bulk, checkpoints, doc_marks, freshness
+from . import base, indices, embed_ahead, embed_cache, embed_fill, embed_keep, rag_chunks, doc_chunks, bulk, checkpoints, doc_marks, freshness, ocr_carry
 
 _log = logging.getLogger("sherpa")
 _SCROLL_PAGE = 1000
@@ -24,7 +24,8 @@ _KEY_CHECK_MAX = 2000    # 確かめるキーがこの数を超えたら、確�
 class _DocPlan:
     """1 文書の、原本のパスと、複製の中へ入れた新しい断片の ID と、ベクトルつきの断片の数・入れ替える前の断片の数（本文は持たない）。
     `entry` は ES の部分更新の控えの 1 行（ES に入れない・無くなった文書は None）。`d` は列挙済みの文書（あれば分類し直さない）、
-    `removed` は資料フォルダから無くなった文書（古い断片を消すだけ）。
+    `removed` は資料フォルダから無くなった文書（古い断片を消すだけ）。`missing` はベクトル無しで入れた断片の数、
+    `known_gap` は公開中の索引でもベクトルが欠けている、変わっていない文書（また拒まれても索引は悪くならないので、広範な拒否の判定に数えない）。
     """
     rel: str
     path: Path
@@ -34,6 +35,8 @@ class _DocPlan:
     entry: es_marks.DocMark | None = None
     d: dict | None = None
     removed: bool = False
+    missing: int = 0
+    known_gap: bool = False
 
 
 @dataclass
@@ -41,7 +44,7 @@ class _Plan:
     """複製の中へ入れた新しい断片の記録（ID とキャッシュのキーの文字列・件数だけ。本文とベクトルは持たない）。`keys` は全部の文書の新しい断片のキー。
     `res_map` は資料フォルダの重要度の解決結果（送るときに文書ごとの読み手を作るのに使う）。
     `whole` は資料フォルダの更新の部分更新（`es.partial`）として入れる: 全体の作り直しと同じく、読めない文書は外して理由を控えの行（`entry.degraded`）に残し、
-    埋め込みを取れなかった断片はベクトル無し（`vector_status: missing`）で入れる。`progress(done, total)` は文書ごとに呼ぶ。
+    埋め込みを後回しにする回の断片はベクトル無し（`vector_status: missing`）で入れる。`progress(done, total)` は文書ごとに呼ぶ。
     """
     docs: list = field(default_factory=list)
     res_map: dict = field(default_factory=dict)
@@ -77,7 +80,7 @@ def _precheck(world: str, content_sig: str) -> tuple:
         return None, None, _fail("count_failed")
     ec = embeddings.cfg(base._settings(None), system_settings=base._embed_system_settings_snapshot())
     ec, err = es_publish.update_embed_target(ec, meta)
-    return meta, ec, (_fail(err) if err else None)
+    return meta, ec if err else recovery_context.attach(world, ec), (_fail(err) if err else None)
 
 
 def ready(world: str, content_sig: str) -> str | None:
@@ -127,7 +130,7 @@ def _chunk_reader(world: str, doc: _DocPlan, plan: _Plan) -> tuple:
 def _prepare(world: str, docs: list, row: ReplaceRow, content_sig: str, res_map: dict | None = None) -> tuple:
     """① 始める前。返値 `(ec, 計画（文書ごとのパスと識別子だけ）, 公開中の索引 A, error の戻り値)`。
     前の回の残りの片付け（切り替えの決着・公開していない索引の削除・A の書き込み禁止の解除）を、ほかの確かめより先にする。
-    空き（ES と埋め込みキャッシュの置き場）は片付けの後に確かめ、取り込みの run の中で足りなければ `background.LowDiskStop`。
+    ES の空きは片付けの後に、キャッシュの空きは対象の断片を送る前に確かめる。
     重要度の解決結果 `res_map` が渡されなければ、資料フォルダの木を歩いて解決する。
     """
     if not base.available():
@@ -148,7 +151,7 @@ def _prepare(world: str, docs: list, row: ReplaceRow, content_sig: str, res_map:
     problem = _target_problem(targets)
     if problem:
         return None, None, None, _fail(problem)
-    err_name = checkpoints._replace_space_point(world, indices._store_bytes(targets), embedding=ec is not None)
+    err_name = checkpoints._replace_space_point(world, indices._store_bytes(targets), embedding=False)
     if err_name:
         return None, None, None, _fail(err_name)
     return ec, plan, targets[0], None
@@ -193,44 +196,33 @@ def _embed(world: str, texts: list, ec, plan: _Plan) -> tuple:
     return out
 
 
-def _embed_parts(world: str, parts: list, ec, plan: _Plan) -> tuple:
-    """`parts`（`[(文書, 断片の列)]`）の埋め込みの対象をまとめて `_embed` へ渡す。返値は `_embed` と同じ。
-    複数の文書をまとめた送信が失敗したら、文書ごとに取り直す（1 文書の失敗でほかの文書のベクトルを欠かさない）。"""
-    by_doc = [ts for ts in ([c[2] for c in chunks if not c[3]] for _doc, chunks in parts) if ts]
-    texts = [t for ts in by_doc for t in ts]
-    if len(by_doc) == 1:
-        return _embed(world, texts, ec, plan)
-    failed, consecutive = plan.guard.failed_groups, plan.guard.consecutive
-    out = _embed(world, texts, ec, plan)
-    if plan.guard.failed_groups == failed:   # 取れたか、宛先を確かめられず送っていない
-        return out
-    plan.guard.consecutive = consecutive     # 見限りの回数は、文書ごとの失敗で数える
-    plan.measure["bundle_count"] -= len(texts)
-    got = [_embed(world, ts, ec, plan) for ts in by_doc]
-    return [v for vecs, _r, _e in got for v in vecs], sum(g[1] for g in got), sum(g[2] for g in got)
-
-
 def _send_group(world: str, sender, ec, parts: list, plan: _Plan) -> str | None:
-    """断片のひとまとまり `parts`（`[(文書, 断片の列)]`）に埋め込みを付けて送る。失敗なら理由（取れなければ `embedding_failed`。`plan.whole` ならベクトル無しで入れる。
-    キャッシュの分が今の宛先と違うモデルなら `embed_model_mismatch`）。"""
+    """断片のひとまとまり `parts`（`[(文書, 断片の列)]`）に埋め込みを付けて送る。失敗なら理由。
+    その入力だけが拒まれると確かめた断片（`embed_fill.is_isolated`）はベクトル無しで入れて続ける。
+    ほかの理由で取れなければ `embedding_failed`（`plan.whole` なら `embedding_incomplete`。埋め込みを後回しにする回の `plan.whole` は、ベクトル無しで入れる）。
+    キャッシュの分が今の宛先と違うモデルなら `embed_model_mismatch`。"""
     group = [c for _doc, chunks in parts for c in chunks]
     owners = [doc for doc, chunks in parts for _c in chunks]
     ids = [g[0] for g in group]
     bodies = [g[1] for g in group]
     texts = [g[2] for g in group]
     embed_idx = [i for i, g in enumerate(group) if not g[3]]
+    checkpoints._write_space_point(world, embedding=ec is not None and bool(embed_idx))
     vec_by_idx: dict = {}
     if ec is not None and embed_idx:
         try:
-            vecs, reused, embedded = _embed_parts(world, parts, ec, plan)
+            vecs, reused, embedded = _embed(world, [texts[i] for i in embed_idx], ec, plan)
         except embed_keep.EmbedModelMismatch:
             return "embed_model_mismatch"
-        if any(v is None for v in vecs) and not plan.whole:
-            return "embedding_failed"
+        if not (plan.whole and embedding_choice.deferred()) and any(
+                v is None and not embed_fill.is_isolated(world, ec, embed_cache._chunk_key(ec, texts[i]))
+                for i, v in zip(embed_idx, vecs)):
+            return "embedding_incomplete" if plan.whole else "embedding_failed"
         for i, v in zip(embed_idx, vecs):
             if v is None:
                 bodies[i] = {**bodies[i], "vector_status": "missing"}
                 plan.missing += 1
+                owners[i].missing += 1
             else:
                 vec_by_idx[i] = v
         plan.reused += reused
@@ -255,12 +247,25 @@ def _send_new(world: str, idx: str, ec, plan: _Plan) -> str | None:
     sender = bulk._StreamingBulkSender(world, idx)
     try:
         bundled = plan.whole and ec is not None and embed_ahead.parallel_of(ec) > 1
-        err = (_send_bundled if bundled else _send_each)(world, sender, ec, plan)
-        if err:
+        with checkpoints.watch_recovery(ec):
+            err = (_send_bundled if bundled else _send_each)(world, sender, ec, plan)
+        if err := err or _plan_refusal_error(world, plan):
             return err
         return None if sender.finish() else _sender_error(sender, "bulk_failed")
     finally:
         sender.close()
+
+
+def _plan_refusal_error(world: str, plan: _Plan) -> str | None:
+    """入れ替える文書の断片が全件または広範に拒まれていれば、公開しないための失敗の名前。後回しの回の欠けは数えない。"""
+    if embedding_choice.deferred():
+        return None
+    judged = [d for d in plan.docs if not d.known_gap]
+    refused, filled = sum(d.missing for d in judged), sum(d.vectors for d in judged)
+    if not embed_fill.refused_widely(refused, filled):
+        return None
+    embed_fill.suspect_settings(world, refused, filled)
+    return "embedding_incomplete" if plan.whole else "embedding_failed"
 
 
 def _send_each(world: str, sender, ec, plan: _Plan) -> str | None:
@@ -275,7 +280,6 @@ def _send_each(world: str, sender, ec, plan: _Plan) -> str | None:
                 break
             if plan.whole:
                 checkpoints._stop_point()
-            checkpoints._space_point(world)
             err = _send_group(world, sender, ec, [(doc, group)], plan)
             if err:
                 return _sender_error(sender, err)
@@ -292,7 +296,6 @@ def _send_bundled(world: str, sender, ec, plan: _Plan) -> str | None:
         for parts, finished in _bundles(world, plan):
             if parts:
                 checkpoints._stop_point()
-                checkpoints._space_point(world)
                 err = _send_group(world, sender, ec, parts, plan)
                 if err:
                     return _sender_error(sender, err)
@@ -421,6 +424,19 @@ def _unused_keys(src: str, ec, plan: _Plan) -> None:
     plan.drop_keys = drop
 
 
+def _keep_ocr_keys(world: str, src: str, ec, plan: _Plan) -> bool:
+    """③ 入れ替える文書の OCR の断片の鍵を控え、`_unused_keys` の対象から外す。控えられなければ False（キャッシュの掃除を飛ばす）。"""
+    try:
+        keys = ocr_carry.save_keys(world, src, ec, [d.rel for d in plan.docs])
+    except OSError:
+        _log.warning("es_index: OCR の埋め込みの鍵を控えられませんでした（キャッシュの掃除を飛ばします）: world=%s", world)
+        return False
+    if keys is None:
+        return False
+    plan.keys.update(keys)
+    return True
+
+
 def _delete_old(idx: str, ids: list) -> str | None:
     """④ 古い断片を複製から消す（`_ES_BULK_BATCH_MAX_DOCS` 件ずつ・最後に refresh）。失敗なら理由。"""
     step = bulk._ES_BULK_BATCH_MAX_DOCS
@@ -487,9 +503,10 @@ def _fill_clone(world: str, src: str, idx: str, ec, content_sig: str, plan: _Pla
     err = _send_new(world, idx, ec, plan)
     if err:
         return err
+    ocr_kept = ec is not None and _keep_ocr_keys(world, src, ec, plan)
     try:
         stale = [i for doc in plan.docs for i in _stale_ids(idx, doc)]
-        if ec is not None:
+        if ocr_kept:
             _unused_keys(src, ec, plan)
     except Exception:
         return "search_failed"
@@ -523,6 +540,16 @@ def _build_clone(world: str, src: str, ec, content_sig: str, plan: _Plan, *, sta
         es_publish.discard_building(world)
         return None, refused.name(err)
     return new_idx, None
+
+
+def _mark_ocr(world: str, new_idx: str, plan: _Plan) -> None:
+    """⑤の前: 入れ替えた文書の OCR を後追いの待ちへ戻す。書けなければ複製を捨てて例外を通す（公開中の索引は前のまま）。"""
+    try:
+        ocr_carry.mark_lost(world, [d.rel for d in plan.docs])
+    except BaseException:
+        indices._building[world] = new_idx
+        es_publish.discard_building(world)
+        raise
 
 
 def _swap_in(world: str, new_idx: str, row: ReplaceRow) -> str | None:
@@ -575,20 +602,23 @@ def replace_documents(world: str, docs: list, *, row: ReplaceRow, content_sig: s
     ⑥ 使われなくなった埋め込みのキャッシュのキーを消し、複製の書き込み禁止を外し、ES の部分更新の控えを入れ替えた文書の分だけ書き直す
     ②〜④で止まったら複製を捨てる（公開中の索引は古い断片のまま）。1 文書でも読めない・確かめが合わなければ全体を失敗にする。⑤の結果が確かめられないときは両方残す。
     取り込みの run の中で空きが足りなければ `background.LowDiskStop` を呼び出し元へ通す（一般の失敗にしない）。
-    返値 `{available, error?, chunks, deleted, embedded, reused, doc_count}`（`chunks` は渡した文書の断片の数の合計・`doc_count` は索引全体）。
+    返値 `{available, error?, chunks, deleted, embedded, reused, doc_count, vectors_missing?, embed_partial_failure?}`（`chunks` は渡した文書の断片の数の合計・`doc_count` は索引全体・
+    `vectors_missing` は、その入力だけが拒まれてベクトル無しで入れた断片の数）。
     `res_map`（重要度の解決結果）が渡されれば、資料フォルダの木を歩かずにそれを断片へ焼き込む。
     守ること: 公開中の索引へ断片を書かない・消さない。切り替えを送った後は複製を消さない。
     """
+    embed_fill.begin_run(world)
     ec, plan, src, err = _prepare(world, docs, row, content_sig, res_map)
     if err:
         return err
     new_idx, err_name = _build_clone(world, src, ec, content_sig, plan)
     if err_name:
         return _fail(err_name)
+    _mark_ocr(world, new_idx, plan)
     err_name = _swap_in(world, new_idx, row)
     if err_name:
         return _fail(err_name)
     _tidy_after_swap(world, new_idx, ec, plan)
     _record_marks(world, src, new_idx, plan, row)
     return {"available": True, "chunks": plan.chunks, "deleted": plan.deleted, "embedded": plan.embedded,
-            "reused": plan.reused, "doc_count": plan.total}
+            "reused": plan.reused, "doc_count": plan.total, **({"vectors_missing": plan.missing, "embed_partial_failure": True} if plan.missing else {})}

@@ -81,6 +81,9 @@ _install_entrance(__name__, "sherpa", {
     "EMBED_BATCH_DEFAULT": "embed_config",
     "EMBED_BATCH_MIN": "embed_config",
     "EMBED_BATCH_MAX": "embed_config",
+    "EMBED_TABLE_MAX_ROWS_DEFAULT": "embed_config",
+    "EMBED_TABLE_MAX_ROWS_MIN": "embed_config",
+    "EMBED_TABLE_MAX_ROWS_MAX": "embed_config",
     "EMBED_PARALLEL_DEFAULT": "embed_config",
     "EMBED_PARALLEL_MIN": "embed_config",
     "EMBED_PARALLEL_MAX": "embed_config",
@@ -97,6 +100,7 @@ _install_entrance(__name__, "sherpa", {
     "_effective_int": "embed_config",
     "effective_embed_request_timeout": "embed_config",
     "effective_embed_batch_size": "embed_config",
+    "effective_embed_table_max_rows": "embed_config",
     "openai_model_max_dim": "embed_config",
     "openai_model_default_dim": "embed_config",
     "effective_embed_dim": "embed_config",
@@ -129,19 +133,53 @@ def _embed_batch_worker(batch: list, c: dict, deadline: float | None = None) -> 
     return vecs, tokens, calls, elapsed_ms
 
 
+def _submit(group: embed_request.SendGroup, pool: concurrent.futures.Executor, batch: list, *args) -> concurrent.futures.Future:
+    """`batch` の送信を始めて `group` に足す。1 つでも失敗すれば全体の失敗が決まるので、受け取りを待たずに残りの送信を止める。"""
+    with group.bound():
+        future = pool.submit(contextvars.copy_context().run, _embed_batch_worker, batch, *args)
+    group.append(future)
+
+    def settle(done) -> None:
+        if done.cancelled() or done.exception() is not None or not _settled(done.result()[0], batch):
+            group.abort()
+
+    future.add_done_callback(settle)
+    return future
+
+
+def _complete(vecs, batch: list) -> bool:
+    return isinstance(vecs, list) and len(vecs) == len(batch)
+
+
+def _settled(vecs, batch: list) -> bool:
+    """全部の入力が、取れたか、隔離に決まったか。"""
+    return _complete(vecs, batch) and not any(v is embed_request.MISSED for v in vecs)
+
+
 def send_ahead(texts: list, c: dict, pool: concurrent.futures.Executor) -> list | None:
     """`embed` と同じ分け方で `pool` に送信だけを始める。返した future は、同じ `texts`・`c` の `embed(futures=...)` で受け取る。分けられない文なら None。"""
     try:
         batches = list(embed_vectors._window_batches(texts, c.get("batch", embed_vectors._BATCH)))
     except (TypeError, UnicodeError, ValueError):
         return None
-    return [pool.submit(contextvars.copy_context().run, _embed_batch_worker, batch, c) for _origins, batch in batches]
+    group = embed_request.SendGroup()
+    for _origins, batch in batches:
+        _submit(group, pool, batch, c)
+    return group
+
+
+def cancel_ahead(futures: list | None) -> None:
+    """`send_ahead` の送信をやめる。未着手は取り消し、走っている分は次の送信の直前で止める（終わりは待たない）。"""
+    if isinstance(futures, embed_request.SendGroup):
+        futures.abort()
+    for future in futures or ():
+        future.cancel()
 
 
 def _embed_batches_parallel(batches: list[tuple[list, list]], c: dict, parallel: int, metrics: dict | None = None,
-                            deadline: float | None = None, futures: list | None = None) -> list[list] | None:
+                            deadline: float | None = None, futures: list | None = None, partial: bool = False) -> list | None:
     """有界スレッドプールで複数バッチを並列送信する（`origins` による順序復元は呼び出し元）。
-    一部でも失敗したら None。早期打ち切り時も、走り始めたバッチは完了を待つ（未着手だけ cancel）。
+    一部でも失敗したら None（`partial` なら、取れたバッチだけを入れ、ほかを None にした列）。早期打ち切り時は、未着手を cancel し、走り始めたバッチは再送・復旧待ちをやめさせて終わりを待つ（送信中の 1 回は待つ）。
     ワーカーは `contextvars.copy_context().run()` で起動する（`llm.no_proxy_requests()` を伝播させるため）。
     `futures`（`send_ahead`）を渡すと、新しく送らずにその結果を受け取る（取り消し済みを含めば失敗）。
     """
@@ -149,6 +187,8 @@ def _embed_batches_parallel(batches: list[tuple[list, list]], c: dict, parallel:
     results: list[list | None] = [None] * len(batches)
     failed = futures is not None and any(future.cancelled() for future in futures)
     merged: set = set()
+    received: set = set()
+    dropped: list[str] = []   # 後始末で見つけた例外の型名（本文は秘密を含みうるので持たない）
     future_to_index: dict = {}
 
     def _merge(future) -> tuple:
@@ -163,41 +203,106 @@ def _embed_batches_parallel(batches: list[tuple[list, list]], c: dict, parallel:
         return vecs, tokens, calls
 
     executor = None
+    group = futures if futures is not None else embed_request.SendGroup()
     try:
         if futures is not None:
             future_to_index.update((future, index) for index, future in enumerate(futures))
         else:
             executor = concurrent.futures.ThreadPoolExecutor(max_workers=min(parallel, len(batches)))
             for index, (_origins, batch) in enumerate(batches):
-                ctx = contextvars.copy_context()
-                future = executor.submit(ctx.run, _embed_batch_worker, batch, c, *(() if deadline is None else (deadline,)))
+                future = _submit(group, executor, batch, c, *(() if deadline is None else (deadline,)))
                 future_to_index[future] = index
         for future in () if failed else concurrent.futures.as_completed(future_to_index):
             index = future_to_index[future]
+            received.add(future)
             try:
                 vecs, _tokens, _calls = _merge(future)
             except concurrent.futures.CancelledError:
                 failed = True  # 結果の無いバッチ＝失敗
                 break
             batch = batches[index][1]
-            if not isinstance(vecs, list) or len(vecs) != len(batch):
+            if not _complete(vecs, batch):
                 failed = True
                 # 以降の完了は待たない（`finally` の `shutdown` が未着手を cancel する。`shutdown()` は 1 回だけ呼ぶ）
                 break
             results[index] = vecs
+            if not _settled(vecs, batch):
+                failed = True
+                break
     finally:
+        cancel_ahead(group)   # 全部そろった後なら何も起きない
         if executor is not None:
             executor.shutdown(wait=True, cancel_futures=True)
         else:   # プールはほかのまとまりも使うので閉じない
             concurrent.futures.wait([future for future in future_to_index if not future.cancel()])
-        # 早期打ち切り後に完了した実行中バッチの計測も記録に載せる
-        for future in future_to_index:
-            if future.done() and not future.cancelled():
+        # 早期打ち切り後に完了した実行中バッチの計測も記録に載せる（`partial` なら取れたベクトルも残す）
+        for future, index in future_to_index.items():
+            if future not in received and future.done() and not future.cancelled():
                 try:
-                    _merge(future)
-                except Exception:
-                    pass
-    return None if failed else results
+                    vecs, _tokens, _calls = _merge(future)
+                except Exception as exc:   # ここで送出すると、元の失敗を上書きし、取れたベクトルも捨ててしまう
+                    dropped.append(type(exc).__name__)
+                    continue
+                if results[index] is None and _complete(vecs, batches[index][1]):
+                    results[index] = vecs
+        if dropped:
+            embed_request._log.warning("embedding batches failed during cleanup: provider=%s count=%s error_types=%s",
+                                       c.get("provider"), len(dropped), ",".join(sorted(set(dropped))))
+    if dropped:   # 元の失敗が例外なら、ここへは来ずにその例外が伝わる
+        embed_request._note_failure(embed_request.EmbedFailure("error", error_type=dropped[0]))
+        isolation = embed_request._isolation.get()
+        if isolation is not None:
+            isolation.stop()   # 分類されずに抜けた例外は、入力のせいとも、待てば直るとも言えない
+    return None if failed and not partial else results
+
+
+def _usable(vecs, batch: list, dimension: int) -> bool:
+    if not _complete(vecs, batch):
+        return False
+    for vector in vecs:
+        if not isinstance(vector, embed_request.Unfilled) and not embed_vectors.is_valid_vector(vector, dimension):
+            _note_bad_vector(vector, dimension)
+            return False
+    return True
+
+
+def _embed_isolating(batches: list, count: int, c: dict, parallel: int, isolation: embed_request.Isolation, metrics: dict,
+                     deadline: float | None, futures: list | None) -> list | None:
+    """`embed` の送信と受け取りを、取れた分を捨てずに行う。戻りは `count` 件の、ベクトルか `embed_request.Unfilled`（1 つも決まらなければ None）。"""
+    dimension = c["dim"]
+    if futures is not None or (len(batches) >= 2 and parallel > 1):
+        results = _embed_batches_parallel(batches, c, parallel, metrics=metrics, deadline=deadline, futures=futures, partial=True)
+        embed_request.check_send()
+    else:
+        results = [None] * len(batches)
+        for index, (_origins, batch) in enumerate(batches):
+            started = time.monotonic()
+            results[index] = embed_request._send_batch(batch, c, deadline)
+            metrics["api_cumulative_ms"] += (time.monotonic() - started) * 1000
+            embed_request.check_send()
+            if isolation.stopped or not _settled(results[index], batch):
+                break
+    grouped: list[list] = [[] for _ in range(count)]
+    unfilled: dict = {}
+    for (origins, batch), vecs in zip(batches, results):
+        if vecs is not None and not _usable(vecs, batch, dimension):
+            isolation.stop()   # 形や次元の違う応答は、入力ではなく接続先の異常
+            vecs = None
+        for origin, vector in zip(origins, vecs or [embed_request.MISSED] * len(batch)):
+            if not isinstance(vector, embed_request.Unfilled):
+                grouped[origin].append(vector)
+            elif unfilled.get(origin) is not embed_request.ISOLATED:   # 分けた一部でも拒まれると決まった文は、送り直しても取れない
+                unfilled[origin] = vector
+    out: list = []
+    for origin, vectors in enumerate(grouped):
+        if origin in unfilled:
+            out.append(unfilled[origin])
+            continue
+        pooled = None if not vectors else vectors[0] if len(vectors) == 1 else embed_vectors._mean_l2(vectors, dimension)
+        if pooled is None:
+            isolation.stop()
+        out.append(embed_request.MISSED if pooled is None else pooled)
+    return None if all(v is embed_request.MISSED for v in out) else out
 
 
 def _note_bad_vector(vector, dimension: int) -> None:
@@ -223,6 +328,7 @@ def embed(texts: list, c: dict, *, user_id: str | None = None, world: str | None
     バッチループ全体を `metering.acc_begin()`／`acc_end()` で囲み、`kind='embed'` で 1 呼び出し 1 行記録する。
     `deadline_s`（省略可）: 呼び出し全体の総期限（秒）。通信の応答待ちと再送をこの残り時間で打ち切り、間に合わなければ None。取り込みは渡さない。
     `futures`（省略可）: 同じ `texts`・`c` で `send_ahead` が始めた送信。新しく送らずに受け取り、検証と計量は同じように行う。
+    `embed_request._isolation` が立っているとき（取り込み）だけ、一部の失敗では None にせず、取れなかった位置に `embed_request.Unfilled` を置いて返す。
     """
     if not isinstance(c, dict) or not texts or not isinstance(texts, list) or any(not isinstance(text, str) for text in texts):
         return None
@@ -244,6 +350,11 @@ def embed(texts: list, c: dict, *, user_id: str | None = None, world: str | None
         parallel = c.get("parallel")
         if not isinstance(parallel, int) or isinstance(parallel, bool) or parallel < 1:
             parallel = 1
+        isolation = embed_request._isolation.get()
+        if isolation is not None:
+            out = _embed_isolating(batches, len(texts), c, parallel, isolation, api_measure, deadline, futures)
+            completed = out is not None and not any(isinstance(v, embed_request.Unfilled) for v in out)
+            return out
         if futures is not None or (len(batches) >= 2 and parallel > 1):
             results = _embed_batches_parallel(batches, c, parallel, metrics=api_measure, deadline=deadline, futures=futures)
             embed_request.check_send()

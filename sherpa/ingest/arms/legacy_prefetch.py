@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import errno
 import logging
 import shutil
 import tempfile
@@ -18,7 +19,7 @@ from pathlib import Path
 
 from sherpa.env_int import env_int
 
-from .. import mem_guard
+from .. import background, mem_guard
 from .legacy_convert import libreoffice, soffice, cache, convert, base, settings
 
 _log = logging.getLogger("sherpa.convert.libreoffice")
@@ -69,6 +70,8 @@ class LegacyPrefetcher:
         self._entries: dict[str, _Entry] = {}
         self._pending: dict[str, _Entry] = {}
         self._closed = False
+        self._watch_temp = background.in_run()
+        self._disk_stop: tuple[int | None, str | None] | None = None
         self._timed_out: set[str] = set()
         self.planned = 0
         self.stored = 0
@@ -113,27 +116,26 @@ class LegacyPrefetcher:
         return self
 
     def __exit__(self, *exc) -> None:
-        self.close()
+        self.close(check_disk=exc[0] is None)
 
     def settle(self, rel: str) -> None:
         """`rel` が変換中なら終わるまで待つ。未着手なら先変換の対象から外す（本体ループが自分で変換する）。"""
         with self._cond:
             entry = self._entries.get(rel)
-            if entry is None:
-                return
-            if entry.state == "queued":
+            while entry and entry.state == "running" and not self._closed and not self._disk_stop:
+                self._cond.wait(timeout=1.0)
+            if self._disk_stop:
+                raise background.LowDiskStop(*self._disk_stop)
+            if entry and entry.state == "queued":
                 self._pending.pop(rel, None)
                 entry.state = "claimed"
-                return
-            while entry.state == "running" and not self._closed:
-                self._cond.wait(timeout=1.0)
 
     def timed_out(self, rel: str) -> bool:
         """`settle(rel)` の後に呼ぶ。先変換が 1 件分の上限まで使って時間切れにした原本か（本体ループは変換し直さない）。"""
         with self._cond:
             return rel in self._timed_out
 
-    def close(self) -> None:
+    def close(self, *, check_disk=True) -> None:
         with self._cond:
             if self._closed:
                 return
@@ -145,12 +147,14 @@ class LegacyPrefetcher:
             t.join(timeout=30)
         _log.info("旧形式の先変換を使いました: %d/%d件（バッチ %d・並列 %d）",
                   self.stored, self.planned, self._batch, self._workers)
+        if check_disk and self._disk_stop:
+            raise background.LowDiskStop(*self._disk_stop)
 
     def _may_continue(self) -> bool:
         """次のバッチへ進んでよいか。空きメモリを待ち、空かなければ並列を 1 つ減らす（減らした分のスレッドは、この判定で終わる）。"""
         with self._cond:
-            if self._closed:
-                return True
+            if self._closed or self._disk_stop:
+                return False
             if self._alive > self._allowed:
                 self._alive -= 1
                 return False
@@ -196,6 +200,15 @@ class LegacyPrefetcher:
             try:
                 self._process(batch)
             except Exception as e:
+                if isinstance(e, background.LowDiskStop) or (isinstance(e, OSError) and e.errno == errno.ENOSPC):
+                    with self._cond:
+                        if self._disk_stop is None:
+                            self._disk_stop = ((e.free_bytes, e.failure_reason) if isinstance(e, background.LowDiskStop)
+                                               else (None, background.DISK_SPACE_EXHAUSTED))
+                        self._pending.clear()
+                        self._cond.notify_all()
+                    self._tracker.kill_all()
+                    return
                 _log.warning("旧形式の先変換のバッチが失敗しました（%s %d件・理由: %s）。本体が 1 件ずつ変換し、原因の資料をログに残します",
                              batch[0].ext, len(batch), e.__class__.__name__, exc_info=True)
             finally:
@@ -207,6 +220,9 @@ class LegacyPrefetcher:
     def _process(self, batch: list[_Entry]) -> None:
         """バッチを変換し、出力ができたものから 1 件ずつキャッシュへ書いて完了にする。揃わなかったものは放置する。"""
         def store(i: int, data: bytes) -> None:
+            with self._cond:
+                if self._disk_stop:
+                    return
             entry = batch[i]
             if cache.store_cache(entry.cache_path, entry.key_path, data, entry.key):
                 with self._cond:
@@ -246,16 +262,19 @@ class LegacyPrefetcher:
         原本は触らず、一時 dir に置いたコピーだけを渡す（LibreOffice はシンボリックリンクを辿って原本の横にロックファイルを作る）。"""
         ext = batch[0].ext
         target_ext = convert.LEGACY_EXT_MAP[ext]
-        work = tempfile.mkdtemp(prefix="sherpa-lo-batch-")
-        profile = tempfile.mkdtemp(prefix="sherpa-lo-profile-")
-        outdir = tempfile.mkdtemp(prefix="sherpa-lo-out-")
+        work = profile = outdir = None
         try:
+            work = tempfile.mkdtemp(prefix="sherpa-lo-batch-")
+            profile = tempfile.mkdtemp(prefix="sherpa-lo-profile-")
+            outdir = tempfile.mkdtemp(prefix="sherpa-lo-out-")
             links: dict[int, Path] = {}
             for i, entry in enumerate(batch):
                 link = Path(work) / f"{i}{ext}"
                 try:
                     shutil.copyfile(entry.src, link)
-                except OSError:
+                except OSError as exc:
+                    if exc.errno == errno.ENOSPC:
+                        raise
                     continue
                 links[i] = link
             if not links:
@@ -271,6 +290,8 @@ class LegacyPrefetcher:
                 done = set(links) if libreoffice._run_soffice(cmd, label, timeout=timeout, quiet=True,
                                                     tracker=self._tracker) else set()
             failure = base.take_soffice_failure()
+            if self._watch_temp and not self._tracker.closed and (failure or len(done) < len(links)):
+                libreoffice._check_failed_temp(outdir, failure)
             if failure == "timeout":
                 self._mark_timed_out(batch, sorted(links), outdir, ext, target_ext)
             if failure is not None:
@@ -280,13 +301,18 @@ class LegacyPrefetcher:
                 path = Path(outdir) / f"{i}{target_ext}"
                 try:
                     data = path.read_bytes() if path.is_file() else None
-                except OSError:
+                except OSError as exc:
+                    if exc.errno == errno.ENOSPC:
+                        raise
                     continue
                 if data is not None:
                     store(i, data)
+                elif self._watch_temp and not self._tracker.closed:
+                    libreoffice._check_failed_temp(outdir, None)
         finally:
             for d in (work, profile, outdir):
-                shutil.rmtree(d, ignore_errors=True)
+                if d is not None:
+                    shutil.rmtree(d, ignore_errors=True)
 
 
 def _output_marker(outdir: str, i: int, ext: str, target_ext: str) -> Path:

@@ -180,6 +180,10 @@ def _target(data, cmd, settings):
     if cmd.action == "build":
         if other and not cmd.overwrite:
             raise HTTPException(409, "待機中の検索データを置き換える確認が必要です。")
+        settings = dict(settings)
+        settings.pop("embed_table_max_rows", None)
+        if "embed_table_max_rows" in live["settings"]:
+            settings["embed_table_max_rows"] = live["settings"]["embed_table_max_rows"]
         return "standby", state.new_slot("B" if live["slot"] == "A" else "A", settings)
     if not other or (cmd.slot and cmd.slot != other["slot"]):
         raise HTTPException(409, "待機中のデータを指定してください。")
@@ -194,7 +198,7 @@ def _work(c, data, cmd, actor, snapshot):
     from . import binding, runtime
 
     view, source, settings = snapshot
-    if cmd.action != "delete" and view["free_bytes"] < view["required_bytes"]:
+    if cmd.action != "delete" and view["free_bytes"] is not None and view["free_bytes"] < view["required_bytes"]:
         raise HTTPException(507, "構築に必要な空き容量がありません。")
     if cmd.action == "update" and not cmd.approved and (
             data["mode"] == "manual" or data["mode"] == "important" and view["live_changes"]["major"]):
@@ -203,7 +207,7 @@ def _work(c, data, cmd, actor, snapshot):
     world = data["world"]
     with binding.exclusive(world, target["slot"]):
         if cmd.action != "delete":
-            runtime.preflight(world, target, actor, data["live"])
+            runtime.preflight(world, target, actor, data["live"], source[1])
         data.update(busy=True, target=key, failure=None)
         if key == "standby":
             data[key] = target

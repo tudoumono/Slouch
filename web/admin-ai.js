@@ -40,14 +40,24 @@
     return body;
   }
 
+  function localDimension(s, key, provider) {
+    return input(key, provider + ' の次元数（64〜4096）', s[key],
+      'type="number" step="1" min="64" max="4096" placeholder="モデルの既定値"');
+  }
+
   function tuning(s, vector) {
     const reason = s.depth_profile.codex_reasoning;
     const examples = s.chat_examples;
     const body = vector ?
-      panel('ベクトルの作成', (s.embed_dim.applies ? number('embed_dim', '次元数', s.embed_dim) + '<output data-impact></output>' :
-        '<p>Ollama の次元数は選択したモデルで決まります。</p>') +
+      panel('ベクトルの作成', (s.embed_dim.applies ? number('embed_dim', 'OpenAI の次元数', s.embed_dim) + '<output data-impact></output>' : '') +
+        localDimension(s, 'ollama_embed_dim', 'Ollama') +
+        localDimension(s, 'infinity_embed_dim', 'Infinity') +
+        '<p>Ollama と Infinity は空欄でモデルの既定値を使います。指定した次元数は新規登録と新しい検索データの作成に使い、公開中のデータは変わりません。次元数を減らすと検索精度が下がる場合があります。保存後にモデルの動作を確認してください。指定に対応しないモデルは確認に失敗します。</p>' +
         number('embed_parallel', '同時送信数', s.embed_parallel, 16) +
-        number('embed_batch_size', '1回に送る件数', s.embed_batch_size),
+        number('embed_batch_size', '1回に送る件数', s.embed_batch_size) +
+        number('embed_table_max_rows', '表をまとめて埋め込む最大行数', s.embed_table_max_rows) +
+        '<p>1〜50行で指定します。1回の送信件数とは別に、表の何行を1本のベクトルにまとめるかを決めます。UTF-8で7,600バイトを超える前や表の境界で区切ります。行数を増やすと容量を抑えられる場合がありますが、検索精度が下がることがあります。</p>' +
+        '<p>新規フォルダの初回取り込みから適用します。登録済みのフォルダ、進行中の取り込み、後日の埋め込み補充には作成時の値を使います（旧版は20行）。</p>',
       '次元数やモデルを変えた後は索引を照合してください。不一致の間はキーワード検索で続けます。') +
       panel('待ち時間', number('search_embed_timeout_s', '検索時の総待ち時間（秒）', s.search_embed_timeout_s) +
         number('embed_request_timeout_s', '取り込み時の1回の待ち時間（秒）', s.embed_request_timeout_s) +

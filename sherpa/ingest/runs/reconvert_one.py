@@ -79,11 +79,11 @@ class _ReconvertRun:
             _log.warning("Webhook 通知の起動に失敗しました（再変換自体は継続）: world=%s", world, exc_info=True)
         return {"world": world, "rel": rel, "status": status, "flags": flags, "run": rec}
 
-    def stopped(self, exc, *, published=None):
-        """空きの不足で止まった（その文書の行は残す）。"""
+    def stopped(self, exc, *, published=None, nothing_swapped=False):
+        """空きの不足で止まった。入れ替え済みならその文書の行を残す。"""
         stop = background.stop_record(exc)
         self.flags.extend(stop["flags"])
-        return self.finish("failed", published=published, stop_reason=stop["stop_reason"])
+        return self.finish("failed", published=published, stop_reason=stop["stop_reason"], nothing_swapped=nothing_swapped)
 
     def blocked(self, reason, *, published=None, swapped=False):
         self.flags.append({"doc": self.rel, "action": "blocked", "reason": reason})
@@ -150,7 +150,10 @@ def _convert(rc) -> dict | None:
     world, rel, replace_row, dmd = rc.world, rc.rel, rc.replace_row, rc.dmd
     if not publish.drop_conversion_cache(dmd, rel, row=replace_row):
         return rc.blocked("reconvert_cache_drop_failed")
-    rep = source_guard.derive_one(rc.wd, dmd, rc.rp, rel, row=replace_row, world=world)
+    try:
+        rep = source_guard.derive_one(rc.wd, dmd, rc.rp, rel, row=replace_row, world=world)
+    except background.LowDiskStop as e:
+        return rc.stopped(e, nothing_swapped=True)
     reason = (_failed_doc_reasons(rep).get(rel) or rep.get("error")
               or (None if rep.get("converted") else ("unsupported" if rep.get("unsupported")
                                                       else "reconvert_not_converted")))

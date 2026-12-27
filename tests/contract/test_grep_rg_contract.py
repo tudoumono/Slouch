@@ -20,7 +20,7 @@ import pytest
 
 from sherpa import corpus_docs, grep_tool as G, rg_search, search_cache, store, tool_dispatch as TD
 from sherpa import worlds as W
-from sherpa import scope_sel
+from sherpa import path_rules, scope_sel
 
 from _fake_bin import write_fake
 
@@ -71,6 +71,7 @@ def count_discover(monkeypatch):
 
 def _isolated_world(monkeypatch, tmp_path, root, world="rgworld"):
     """`grep_search(roots=None)` が読む world_dir と派生の置き場を tmp へ隔離する（DB 不要）。"""
+    monkeypatch.setenv(path_rules.ENV_KEY, "{}")
     der = tmp_path / "derived"
     monkeypatch.setenv("SHERPA_DERIVED_DIR", str(der))
     monkeypatch.setattr(W, "world_dir", lambda w: root)
@@ -251,6 +252,7 @@ def test_documents_listing_uses_cache_and_follows_file_changes(monkeypatch, tmp_
 
 
 def test_read_doc_total_lines_cached_and_invalidated(monkeypatch, tmp_path):
+    monkeypatch.setenv(path_rules.ENV_KEY, "{}")
     world = "rdcache"
     kb = tmp_path / "kb"
     doc = kb / world / "doc.md"

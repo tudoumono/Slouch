@@ -568,9 +568,12 @@ def _cleanup(ctx: Ctx) -> None:
 
 def run_case(name: str, base: Path) -> dict:
     from _worker_golden_cases import CASES
+    from sherpa import store
     tmp = Path(base) / name
     shutil.rmtree(tmp, ignore_errors=True)
     tmp.mkdir(parents=True)
+    # `capture` は操作の前に採番の連番を読むので、空の DB で単独に走っても表があるようにする（先行の試験に頼らない）
+    store.init_schema()
     with environment(tmp) as ctx:
         try:
             return CASES[name](ctx)

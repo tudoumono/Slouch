@@ -145,10 +145,13 @@ SYSTEM_SETTINGS_VIEW = {
     # `sherpa/embeddings.py::EMBED_PARALLEL_DEFAULT`（4）。env フォールバックは持たない。
     "embed_parallel": {"configured": None, "effective": 4, "default": 4},
     "embed_dim": {"configured": None, "effective": 1536, "default": 1536, "min": 64, "max": 4096, "applies": True},
+    "ollama_embed_dim": None,
+    "infinity_embed_dim": None,
     "embed_provider": {"configured": None, "effective": "auto", "default": "auto", "options": ["auto", "ollama"], "ollama_model": "bge-m3"},
     "search_embed_timeout_s": {"configured": None, "effective": 10, "default": 10, "min": 1, "max": 120},
     "embed_request_timeout_s": {"configured": None, "effective": 60, "default": 60, "min": 10, "max": 600},
     "embed_batch_size": {"configured": None, "effective": 50, "default": 50, "min": 1, "max": 200},
+    "embed_table_max_rows": {"configured": None, "effective": 20, "default": 20, "min": 1, "max": 50},
     # 素の Codex モード（docs/archive/2026-09-24-素のCodexモード.md §1.1）。
     "codex_mode": {"configured": None, "effective": "standard", "default": "standard", "options": ["standard", "plain"]},
     "chat_max_turns": {

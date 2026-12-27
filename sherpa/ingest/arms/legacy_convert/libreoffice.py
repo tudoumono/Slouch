@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 import signal
@@ -12,7 +13,7 @@ import tempfile
 import threading
 from pathlib import Path
 
-from sherpa.ingest import child_registry, mem_guard
+from sherpa.ingest import background, child_registry, mem_guard
 
 from . import base, soffice
 
@@ -96,7 +97,9 @@ def _convert_xls_keep_values(bin_path: str, src: Path, profile: str, outdir: str
     try:
         module.write_text(_KEEP_VALUES_MODULE, encoding="utf-8")
         shutil.copyfile(src, link)
-    except OSError:
+    except OSError as exc:
+        if exc.errno == errno.ENOSPC:
+            raise
         return False
     target = Path(outdir) / "out.xlsx"
     cmd = [bin_path, "--headless", "--norestore", f"-env:UserInstallation={uri}",
@@ -117,26 +120,48 @@ def _convert_xls_keep_values_batch(bin_path: str, work: str, profile: str, outdi
     module = Path(profile) / "user" / "basic" / "Standard" / "Module1.xba"
     try:
         module.write_text(_KEEP_VALUES_MODULE, encoding="utf-8")
-    except OSError:
+    except OSError as exc:
+        if exc.errno == errno.ENOSPC:
+            raise
         return
     cmd = [bin_path, "--headless", "--norestore", f"-env:UserInstallation={uri}",
            f'macro:///Standard.Module1.ConvertXlsxBatch("{work}","{outdir}")']
     _run_soffice(cmd, label, timeout=timeout, quiet=True, tracker=tracker)
 
 
+def _check_failed_temp(outdir: str, failure: str | None) -> None:
+    """子の終了理由とは独立に、掃除する前の実際の出力先で空きを確かめる。"""
+    from sherpa.disk_estimate import LEGACY_TMP_BASE_BYTES
+
+    try:
+        free = shutil.disk_usage(outdir).free
+    except OSError:
+        free = None
+    if free is None or free < LEGACY_TMP_BASE_BYTES:
+        if failure is None:
+            failure = base.take_soffice_failure()
+        reason = {"timeout": "legacy_conversion_timeout", "memory": "memory_exceeded"}.get(
+            failure, "legacy_conversion_failed")
+        raise background.LowDiskStop(free, reason)
+
+
 def _convert_libreoffice(src: Path, target_ext: str) -> bytes | None:
     bin_path = soffice._soffice_bin()
     if not bin_path:
         return None
+    watch_temp = target_ext in {".docx", ".xlsx", ".pptx"} and background.in_run()
     fmt = target_ext.lstrip(".")  # "docx"/"xlsx"/"pptx"
-    profile = tempfile.mkdtemp(prefix="sherpa-lo-profile-")  # プロファイル分離（一時 dir・毎回破棄）
-    outdir = tempfile.mkdtemp(prefix="sherpa-lo-out-")
+    profile = outdir = None
     try:
+        profile = tempfile.mkdtemp(prefix="sherpa-lo-profile-")  # プロファイル分離（一時 dir・毎回破棄）
+        outdir = tempfile.mkdtemp(prefix="sherpa-lo-out-")
         if fmt == "xlsx" and Path(src).suffix.lower() == ".xls":
             with base._convert_lock:
                 kept = _convert_xls_keep_values(bin_path, src, profile, outdir)
             if kept:
                 return (Path(outdir) / "out.xlsx").read_bytes()
+            if watch_temp:
+                _check_failed_temp(outdir, None)
             failure = base.take_conversion_failure_reason()
             if failure in ("timeout", "memory"):
                 base._note_conversion_failure_reason(failure)
@@ -145,6 +170,8 @@ def _convert_libreoffice(src: Path, target_ext: str) -> bytes | None:
         cmd = _build_convert_cmd(bin_path, fmt, outdir, profile, src)
         with base._convert_lock:  # 直列実行（LibreOffice の並列不安定を避ける）
             if not _run_soffice(cmd, src):
+                if watch_temp:
+                    _check_failed_temp(outdir, None)
                 return None
         # soffice は <outdir>/<stem>.<fmt> に出力する。名前ゆらぎに備え target_ext のファイルも拾う。
         expected = Path(outdir) / (src.stem + target_ext)
@@ -152,11 +179,14 @@ def _convert_libreoffice(src: Path, target_ext: str) -> bytes | None:
             (p for p in sorted(Path(outdir).glob("*" + target_ext)) if p.is_file()), None)
         if out is None:
             base._log.warning("legacy 変換の出力が見つかりません: %s", src)
+            if watch_temp:
+                _check_failed_temp(outdir, None)
             return None
         return out.read_bytes()
     finally:
-        shutil.rmtree(profile, ignore_errors=True)
-        shutil.rmtree(outdir, ignore_errors=True)
+        for d in (profile, outdir):
+            if d is not None:
+                shutil.rmtree(d, ignore_errors=True)
 
 
 def render_metafile_png(data: bytes, kind: str) -> tuple[bytes | None, str | None]:
@@ -231,6 +261,8 @@ def _run_soffice(cmd: list[str], src, *, timeout: float | None = None, quiet: bo
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 start_new_session=True, preexec_fn=preexec)
     except OSError as e:
+        if e.errno == errno.ENOSPC:
+            raise
         note("legacy 変換を実行できませんでした（%s）: %s", e.__class__.__name__, src)
         base._soffice_failure_ctx.reason = "error"
         return False

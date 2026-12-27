@@ -7,6 +7,8 @@ from typing import NamedTuple
 
 from . import grep_ocr, scope_infer
 
+HUMAN_ROOT = "human"  # 人向け MD を明示指定で歩く根の印（`roots_spec` の 2 つ目）。派生 MD と同じく真として扱われる
+
 
 class VerifiedRag(NamedTuple):
     root: Path
@@ -33,14 +35,15 @@ def _walk_pruned(root: Path, stats: dict | None = None):
             yield base / name
 
 
-def _prepare_roots(world: str, roots, ocr: bool = False):
+def _prepare_roots(world: str, roots, ocr: bool = False, human: bool = False):
     """`(roots_spec, wd, der_rag)`。`roots_spec` は `(root, is_derived)` のリスト（derived＝Office→決定的 MD の置き場・rel は元 Office に対応＝末尾 .md を剥がす）。
-    `ocr` なら OCR の平文の木を `(root, grep_ocr.OCR_ROOT)` で最後に足す。"""
+    `ocr` なら OCR の平文の木を `(root, grep_ocr.OCR_ROOT)` で最後に足す。
+    `human` なら本文の根は人向け MD の木 `(root, HUMAN_ROOT)` だけにする（原本と rag は通常の検索が見るので、重ねて返さない）。"""
     from . import worlds  # 遅延 import（循環回避）
     if roots is not None:
         return [(Path(r), False) for r in roots], None, None
     wd = worlds.world_dir(world)
-    roots_spec = [(wd, False)] if wd else []
+    roots_spec = [(wd, False)] if wd and not human else []
     from .publication import sources
     derived = sources.derived_roots(world)
     if derived is None:
@@ -49,14 +52,14 @@ def _prepare_roots(world: str, roots, ocr: bool = False):
             return roots_spec, wd, None
         root = worlds.derived_dir(world)
         rag = root / "rag"
-        for directory in (rag, root / "md"):
+        for directory in (root / "md",) if human else (rag, root / "md"):
             if not directory.is_symlink() and directory.is_dir():
-                roots_spec.append((directory, True))
+                roots_spec.append((directory, HUMAN_ROOT if human else True))
         return roots_spec, wd, VerifiedRag(rag, verified)
     der_md, der_rag, der_archives = derived
-    for root in (der_archives, der_rag, der_md):
+    for root in (der_md,) if human else (der_archives, der_rag, der_md):
         if root.is_dir():
-            roots_spec.append((root, root != der_archives))
+            roots_spec.append((root, HUMAN_ROOT if human else root != der_archives))
     ocr_root = grep_ocr.text_root(world) if ocr else None
     if ocr_root is not None:
         roots_spec.append((ocr_root, grep_ocr.OCR_ROOT))

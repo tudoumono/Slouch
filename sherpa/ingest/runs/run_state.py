@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 
 from ... import store, webhooks
-from .. import replace_guard, resource_meter
+from .. import replace_guard, resource_meter, resume_control
 from ..failed_docs_derive import failed_doc_reasons as _failed_doc_reasons
 from . import stage_progress, summaries, failed_list
 
@@ -58,6 +58,7 @@ class _RunState:
         self.derived_published = self.graph_switched = self.ledger_switched = False   # 窓で切り替え、古いものを後片付けに残した
         self.last_office_progress_done = None
         self.last_es_progress_done = None
+        self.reached = None              # 最後に進んだ `(段, 済み, 全体)`。間引く前の値で、止まったときの記録に使う（`es_index` の件数は不明にする）
 
     def partial_stage_snapshot(self) -> dict:
         stage_state = self.stage_state
@@ -82,6 +83,8 @@ class _RunState:
             _log.debug("段の計測の記録に失敗しました（取り込み自体は継続）: stage=%s", stage, exc_info=True)
 
     def progress(self, stage, done=None, total=None):
+        # 守ること: ES の段が知らせるのは読み終えた文書の数で、埋め込みの保存も索引への登録も終えた数ではない。済みとして残さない
+        self.reached = (stage, None, None) if stage == "es_index" else (stage, done, total)
         if stage != self.stage_writer._current:
             self.close_stage_timing()
             self.stage_writer.start(stage)
@@ -89,6 +92,7 @@ class _RunState:
         self.run_progress.set_stage(stage, done, total)
 
     def office_progress(self, done, total):
+        self.reached = ("office_md", done, total)
         # `_PROGRESS_FILE_INTERVAL` 件ごとに間引く（先頭・末尾は必ず書く）
         last = self.last_office_progress_done
         if done in (0, total) or last is None or done - last >= stage_progress._PROGRESS_FILE_INTERVAL:
@@ -116,6 +120,7 @@ class _RunState:
             snap["op"] = op
             if stop.get("stop_reason"):
                 snap["stop_reason"] = stop["stop_reason"]   # 空きの不足で止まった（起動時に自動では再開しない）
+            snap.update(resume_control.stop_fields(world, stop, self.reached))
         if drep is not None:
             # office_md 段の要約（失敗した run でも、derive まで進んでいれば失敗ファイル一覧を残す）
             snap["office_md"] = summaries._office_md_stage_summary(drep)

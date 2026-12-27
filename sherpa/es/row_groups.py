@@ -5,13 +5,14 @@ import itertools
 import re
 from pathlib import Path
 
+from .. import embed_config
 from ..ingest import ocr_router
 from . import rag_chunks
 
 
 # 表の行のまとまり（ベクトルを 1 本だけ付ける単位）。設計: docs/design/rag.md「表の行・本文のまとまり」
 _ROW_GROUP_KINDS = frozenset({"table_record", "coordinate_record"})
-_ROW_GROUP_MAX_ROWS = 20
+_ROW_GROUP_MAX_ROWS = embed_config.EMBED_TABLE_MAX_ROWS_DEFAULT
 _ROW_GROUP_CELL_MAX_CHARS = 32      # 1 つの値の上限（超えた分は切る）
 _ROW_GROUP_ROW_MAX_BYTES = 300      # 値を並べた 1 行の上限（UTF-8）
 _ROW_GROUP_HEAD_MAX_BYTES = 600     # 出所・列名の行それぞれの上限
@@ -369,7 +370,8 @@ def _row_group_entries(group: list, head_lines: list):
         yield es_id, {**body, "row_group_head_chunk_id": head_body["chunk_id"]}, text, True
 
 
-def _iter_rag_chunk_entries(rag_path: Path, rel: str, anchors: dict, base_meta: dict, rows: list | None = None):
+def _iter_rag_chunk_entries(rag_path: Path, rel: str, anchors: dict, base_meta: dict, rows: list | None = None,
+                            *, max_rows: int = _ROW_GROUP_MAX_ROWS):
     """事前に `_rag_chunks_validate()` が `reason=None` を返した `rag_path` をもう一度走査し、`(id, body, text, skip_embed)` を 1 件ずつ yield する。検証済みの `rag_path`／`anchors` でのみ呼ぶ。
     `rows`（省略可）: 検証が `keep` に残した全行。あればファイルを開かずに使う。
     `text` は埋め込みの文字。表の行は連続する行を、表の行でないチャンクは同じ領域・同じ節・同じ種類の連続するチャンクを
@@ -423,7 +425,7 @@ def _iter_rag_chunk_entries(rag_path: Path, rel: str, anchors: dict, base_meta: 
             head = group[0][3]
             row_line = _row_group_line(row, fields, columns)
             if (row.get("parent_id") != head.get("parent_id") or kind != head.get("content_type")
-                    or len(group) >= _ROW_GROUP_MAX_ROWS
+                    or len(group) >= max_rows
                     or group_bytes + len(row_line.encode("utf-8")) + 1 > _ROW_GROUP_MAX_BYTES):
                 yield from _row_group_entries(group, head_lines)
                 group = []

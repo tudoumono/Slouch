@@ -39,6 +39,9 @@ CLASSES: dict[str, str] = {
     "mcp_keys": KEEP,
     "codex_jobs": KEEP,
     "delivery_outbox": KEEP,
+    # 仕事の行だが、失うと試行回数・保留・予算が初期化され、無断の再送になりうるので守る。
+    "ocr_followups": KEEP,
+    "recovery_jobs": KEEP,
     "depth_quality_runs": KEEP,
     "schema_version": KEEP,
     # 作り直せる: 登録したフォルダの取り込み・OCR の読み直しで、同じものがもう一度できる。

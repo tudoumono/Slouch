@@ -81,7 +81,7 @@
       "embed_model": "golden-8",
       "embed_provider": "golden",
       "human_md_sig": "<SIG>",
-      "mapping_version": "15",
+      "mapping_version": "16",
       "quant": "byte_maxabs_v1",
       "source_excluded": true,
       "world_id": "period-proj"
@@ -142,15 +142,21 @@
        "type": "object"
       },
       "logical_record_id": {
+       "doc_values": false,
+       "index": false,
        "type": "keyword"
       },
       "next_chunk_id": {
+       "doc_values": false,
+       "index": false,
        "type": "keyword"
       },
       "parent_id": {
        "type": "keyword"
       },
       "previous_chunk_id": {
+       "doc_values": false,
+       "index": false,
        "type": "keyword"
       },
       "record_identity_values": {
@@ -165,6 +171,8 @@
        "type": "object"
       },
       "row_group_head_chunk_id": {
+       "doc_values": false,
+       "index": false,
        "type": "keyword"
       },
       "row_group_identifier_rows": {
@@ -178,6 +186,8 @@
        "type": "keyword"
       },
       "section_path": {
+       "doc_values": false,
+       "index": false,
        "type": "keyword"
       },
       "text": {
@@ -198,6 +208,7 @@
     },
     "settings": {
      "index": {
+      "codec": "best_compression",
       "merge.policy.max_merge_at_once": 4,
       "merge.policy.segments_per_tier": 4,
       "refresh_interval": "-1",
@@ -240,7 +251,7 @@
      "embed_provider": "golden",
      "human_md_sig": "<SIG>",
      "ingest_no": 1,
-     "mapping_version": "15",
+     "mapping_version": "16",
      "quant": "byte_maxabs_v1",
      "settings_sig": "44136fa355b3678a",
      "source_excluded": true,

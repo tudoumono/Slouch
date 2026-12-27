@@ -18,9 +18,11 @@ def _dispatch(wid: str, op: str, fingerprint: str, payload: dict | None = None, 
     `initial_progress` は受付時に run 行へ書く進捗（省略時は `_initial_progress()`）。
     同じ資料フォルダに queued／extracting の run があり `op`/`fingerprint` が不一致なら 409、終了処理中（`background.stop_accepting()` 済み）は 503。
     """
-    if (payload or {}).get("embedding") == "defer":
+    if (payload or {}).get("embedding") == "defer" and not extra_registry_keys:
         from sherpa import embed_config
-        config = embed_config.cfg(probe=False) or {}
+        from sherpa.publication import binding, state
+        with binding.select(wid, (state.read(wid) or {}).get("live")):
+            config = embed_config.cfg(probe=False) or {}
         if config.get("provider") == "ollama" and not config.get("dim"):
             raise HTTPException(409, "Ollama の埋め込みの次元が未確認のため、初回は通常の取り込みを行ってください。")
     try:

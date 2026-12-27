@@ -41,6 +41,54 @@ def check_schema(world):
             raise RuntimeError("待機側の台帳が不完全です。再構築してください。")
 
 
+def missing_ocr_columns(world):
+    """B の OCR の台帳に足りない列を `表.列` で返す。表がまだ無ければ、`prepare` が今の形で作るので数えない。
+
+    `prepare` の `CREATE TABLE IF NOT EXISTS` は、前の版で作った表に列を足さない。
+    `check_schema` に含めないのは、公開中の B の検索と、待機中の B の削除まで止めないため。
+    """
+    schema = binding.schema(world)
+    tables = [name for name in _TABLES if name.startswith("ocr_")]
+    columns = {}
+    with store._connect() as c:
+        for row in c.execute(
+                "SELECT table_schema,table_name,column_name FROM information_schema.columns "
+                "WHERE table_schema IN ('public',%s) AND table_name=ANY(%s)", (schema, tables)).fetchall():
+            columns.setdefault((row["table_schema"], row["table_name"]), set()).add(row["column_name"])
+    return [f"{name}.{column}" for name in tables if (schema, name) in columns
+            for column in sorted(columns.get(("public", name), set()) - columns[schema, name])]
+
+
+def carry_ocr_results(world, source, target):
+    """`source` の側で使われている OCR の推論の結果を、`target` の側へ足す。足した数を返す。
+
+    写すのは推論の取り置きだけ。仕事と文書の状態は、`target` の派生から展開し直して作る（古い版の状態を持ち込まない）。
+    待ち・読んでいる途中の仕事か展開があれば、どれを使うか決まっていないので、その設定の取り置きを全部写す（`prune_result_cache` と同じ考え方）。
+    """
+    from sherpa.store.ocr_cache_carry import FIELDS
+
+    if source["slot"] == target["slot"]:
+        raise RuntimeError("OCR の結果の写し元と写し先が同じです")
+    if "B" in (source["slot"], target["slot"]):
+        check_schema(world)
+    src, dst = (sql.Identifier(binding.schema(world) if slot["slot"] == "B" else "public") for slot in (source, target))
+    with store._connect() as c:
+        return c.execute(sql.SQL(
+            "INSERT INTO {dst}.ocr_result_cache ({fields}) SELECT {fields} FROM {src}.ocr_result_cache AS cache "
+            "WHERE cache.world=%s AND ("
+            "EXISTS (SELECT 1 FROM {src}.ocr_jobs AS job JOIN {src}.ocr_documents AS doc "
+            "ON doc.world=job.world AND doc.source_rel_path=job.source_rel_path "
+            "AND doc.source_content_hash=job.source_content_hash AND doc.engine_profile_hash=job.engine_profile_hash "
+            "WHERE job.world=cache.world AND job.engine_profile_hash=cache.engine_profile_hash "
+            "AND job.cache_input_fingerprint=cache.input_fingerprint) "
+            "OR EXISTS (SELECT 1 FROM {src}.ocr_jobs AS pending WHERE pending.world=cache.world "
+            "AND pending.engine_profile_hash=cache.engine_profile_hash AND pending.status IN ('queued','leased')) "
+            "OR EXISTS (SELECT 1 FROM {src}.ocr_refresh_runs AS run WHERE run.world=cache.world "
+            "AND run.engine_profile_hash=cache.engine_profile_hash AND run.status IN ('queued','leased'))"
+            ") ON CONFLICT DO NOTHING"
+        ).format(src=src, dst=dst, fields=sql.SQL(",").join(map(sql.Identifier, FIELDS))), (world,)).rowcount
+
+
 def size(root):
     total = 0
     for directory, _, names in os.walk(root, followlinks=False):

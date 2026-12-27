@@ -196,6 +196,22 @@ def same_target(world: str, ec: dict, conn) -> bool:
     return bool(mine and other) and _same_refs(mine[1], other[1])
 
 
+def initial_dimension(world: str, ec: dict) -> int | None:
+    """Infinity の初回延期では固定文だけで次元を測り、後の補充で照合する控えを残す。"""
+    vectors, _ = embeddings.reach_with_failure(list(REF_TEXTS), ec, deadline_s=ec.get("timeout_s"))
+    if not vectors:
+        return None
+    dim = len(vectors[0])
+    if not 0 < dim <= embeddings.EMBED_DIM_MAX or any(len(v) != dim for v in vectors):
+        return None
+    refs = [embeddings.quantize_vector(embeddings.to_vector(v)) for v in vectors]
+    target = {**ec, "dim": dim}
+    if not embed_cache._embed_cache_db_path(world).exists():
+        write_target(world, target, refs)
+    saved = _read_target(world, _ident(target))
+    return dim if saved and _same_refs(refs, saved[1]) else None
+
+
 def index_refs(world: str, ec: dict, *, has_vectors: bool) -> str | None:
     """索引の `_meta.embed_refs` に刻む、決まった文のベクトル。控えが無ければ、ベクトルの無い索引のときだけ今の宛先で作る
     （ベクトルがあるのに控えが無いと、同じモデルで作ったと言えない）。後回しでは送れないので、公開中の索引の素性が同じときだけその控えを引き継ぐ。"""
@@ -254,7 +270,11 @@ def write_target(world: str, ec: dict, refs: list) -> None:
         with conn:
             conn.execute("INSERT OR REPLACE INTO target(ident, sig, refs) VALUES (?, ?, ?)",
                          (_ident(ec), sig, b"".join(r.tobytes() for r in refs)))
-    except sqlite3.Error:
+    except OSError as exc:
+        embed_cache._stop_if_cache_full(exc)
+        raise
+    except sqlite3.Error as exc:
+        embed_cache._stop_if_cache_full(exc)
         base._embed_log.warning("es_index: 埋め込みの宛先の印を書けませんでした（world=%s）", world)
     finally:
         conn.close()

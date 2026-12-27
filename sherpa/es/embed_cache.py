@@ -1,14 +1,18 @@
 """埋め込みのキャッシュ（SQLite）の読み書きと掃除。"""
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import shutil
 import sqlite3
+import stat
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 from .. import embeddings, es_publish, worlds
-from . import base
+from . import base, cache_wal, checkpoints
 
 
 # 埋め込みキャッシュのストア（SQLite の KV 1 ファイル）。資料フォルダ全体のベクトルを dict で持たず、フラッシュに含まれるキーだけを SELECT／INSERT する
@@ -19,12 +23,16 @@ _EMBED_CACHE_DB_NAME = "embed_cache.sqlite3"
 _EMBED_CACHE_F32_NAME = "embed_cache.f32.sqlite3"
 _EMBED_CACHE_I8_NAME = "embed_cache.i8.sqlite3"
 _EMBED_CACHE_TABLES = {"i8": "kv3", "f32": "kv2", "json": "kv"}
+I8_PAGE_SIZE = 32768  # 4 KiB では 2048 次元の行が 1 ページに 1 件しか入らない。
 _EMBED_CACHE_SQL_CHUNK = 500  # 1 回の IN 節に含める上限（SQLite の変数上限への余裕）
 _VACUUM_MIN_RECLAIM_RATIO = 0.25  # 空きページが DB のこの割合以上あるときだけ圧縮する
 _VACUUM_WORK_FACTOR = 2           # 圧縮の作業には DB の大きさのこの倍の空きが要りうる
 # 残す一覧: 埋め込みの素性を替えた回に使わなかった鍵。管理者が手放すまで剪定で消さない（`sherpa.es.embed_keep`）
 _KEPT_DDL = "CREATE TABLE IF NOT EXISTS kept (key TEXT PRIMARY KEY) WITHOUT ROWID"
 _LIVE_DDL = "CREATE TABLE IF NOT EXISTS live (key TEXT PRIMARY KEY) WITHOUT ROWID"
+# 索引に入れた OCR の断片の鍵。索引を入れ替えると OCR は後から入れ直すので、それまで剪定・掃除で消さない（書くのは `sherpa.es.ocr_carry`）
+_OCR_DDL = ("CREATE TABLE IF NOT EXISTS ocr_keys (doc_id TEXT NOT NULL, key TEXT NOT NULL, "
+            "PRIMARY KEY (doc_id, key)) WITHOUT ROWID")
 
 
 class _EmbedConn(sqlite3.Connection):
@@ -57,12 +65,48 @@ def _embed_cache_db_path(world: str) -> Path:
     return _embed_cache_i8_path(world)
 
 
+_filling = ContextVar("filling_vectors", default=None)
+
+
+@contextmanager
+def fill_writes(world: str):
+    """補充の先読み・応答待ち・別の側からの複製を通じて書き込み直前まで空きを確かめる。"""
+    token = _filling.set(world)
+    try:
+        yield
+    finally:
+        _filling.reset(token)
+
+
+def _check_fill_cache_space(world: str) -> None:
+    if _filling.get() == world:
+        free = checkpoints._cache_free_bytes(world)
+        if free is None or free < es_publish.MIN_FREE_BYTES:
+            checkpoints._stop_low(world, free)
+
+
+def _stop_if_cache_full(exc: OSError | sqlite3.Error) -> None:
+    from ..ingest import background
+
+    if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL or getattr(exc, "errno", None) == errno.ENOSPC:
+        if background.in_run():
+            raise background.LowDiskStop(None, background.DISK_SPACE_EXHAUSTED) from exc
+
+
+def _is_corrupt(exc: sqlite3.Error) -> bool:
+    """DB ファイルの破損か。拡張コードは下位 8 ビットの基本コードで見る。守ること: コードの無い例外は破損とみなさない（再利用できるキャッシュを消さない）。"""
+    code = getattr(exc, "sqlite_errorcode", None)
+    return code is not None and code & 0xFF in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
+
+
 def _embed_cache_connect(world: str, *, create: bool) -> _EmbedConn | None:
-    """埋め込みキャッシュ DB へ接続する。`create=False`（読み取り専用）で DB ファイルが無ければ接続せず None（空 DB を作らない）。WAL を有効化する。接続・初期化の失敗（権限等）は None（呼び出し元は miss／書込失敗として扱う）。"""
+    """埋め込みキャッシュ DB へ接続する。`create=False`で DB ファイルが無ければ接続せず None（空 DB を作らない）。WAL を有効化する。接続・初期化の失敗（権限等）は None（呼び出し元は miss／書込失敗として扱う）。"""
     p = _embed_cache_db_path(world)
     kind = _embed_cache_kind(p)
     if not create and not p.exists():
         return None
+    # create=False でも WAL の初期化や保持一覧の更新で書き込みが発生する。
+    _check_fill_cache_space(world)
     for attempt in (0, 1):
         try:
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -72,16 +116,24 @@ def _embed_cache_connect(world: str, *, create: bool) -> _EmbedConn | None:
             try:
                 if kind == "f32":
                     conn.execute("PRAGMA page_size=65536")  # 新しいファイルを作るときだけ効く（1 行が約 6KB のため大きなページにする）
+                elif kind == "i8" and not conn.execute("PRAGMA page_count").fetchone()[0]:
+                    conn.execute(f"PRAGMA page_size={I8_PAGE_SIZE}")
                 conn.execute("PRAGMA journal_mode=WAL")
+                if kind == "i8":
+                    cache_wal.limit_wal_growth(conn)
                 conn.execute(f"CREATE TABLE IF NOT EXISTS {conn.table} "
                              f"(key TEXT PRIMARY KEY, vec {'TEXT' if kind == 'json' else 'BLOB'} NOT NULL)")
-            except sqlite3.Error:
+            except (OSError, sqlite3.Error):
                 conn.close()
                 raise
             return conn
+        except OSError as exc:
+            _stop_if_cache_full(exc)
+            raise
         except sqlite3.DatabaseError as exc:
+            _stop_if_cache_full(exc)
             # 壊れた DB ファイル（"file is not a database" 等）は、書込側（`create=True`）だけが本体と WAL／SHM を 1 回だけ捨てて作り直す（キャッシュは再 embed で戻る）。読取側は miss 扱いのまま
-            if create and attempt == 0 and not isinstance(exc, sqlite3.OperationalError):
+            if create and attempt == 0 and _is_corrupt(exc):
                 base._embed_log.warning("es_index: embed キャッシュDBが壊れているため作り直す（world=%s・%s）",
                                    world, type(exc).__name__)
                 _delete_embed_cache(world)
@@ -110,6 +162,31 @@ def _first_row(conn: _EmbedConn, sql: str):
 def _has_kept(conn: _EmbedConn) -> bool:
     """残す一覧（表 `kept`）に 1 件でもあるか。表が無ければ False。"""
     return _first_row(conn, "SELECT 1 FROM kept LIMIT 1") is not None
+
+
+def _has_ocr(conn: _EmbedConn) -> bool:
+    """OCR の断片の鍵（表 `ocr_keys`）が 1 件でもあるか。表が無ければ False。"""
+    return _first_row(conn, "SELECT 1 FROM ocr_keys LIMIT 1") is not None
+
+
+def _has_vectors(world: str) -> bool:
+    """取り込みで使うキャッシュに、ベクトルの行が 1 件でもあるか。宛先の印だけを書いた DB は False。読み取り専用で開く。
+    守ること: 確かめられなければ OSError（無いとみなさない）。"""
+    path = _embed_cache_db_path(world)
+    try:
+        info = path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError("埋め込みキャッシュが通常のファイルではありません")
+    if not info.st_size:
+        return False
+    table = _EMBED_CACHE_TABLES[_embed_cache_kind(path)]
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1, factory=_EmbedConn)) as conn:
+            return _first_row(conn, f"SELECT 1 FROM {table} LIMIT 1") is not None
+    except sqlite3.Error as exc:
+        raise OSError("埋め込みキャッシュを読めません") from exc
 
 
 def _switch_target(conn: _EmbedConn) -> str | None:
@@ -170,6 +247,7 @@ def _lookup_local(world: str, keys: list, dim: int, *, in_use: bool) -> dict:
         if kept:
             for chunk in _sql_chunks(list(out)):
                 for table in ("kept", "kept_next") if _switch_target(conn) is not None else ("kept",):
+                    _check_fill_cache_space(world)
                     conn.execute(f"DELETE FROM {table} WHERE key IN ({','.join('?' * len(chunk))})", chunk)
             conn.commit()
     except sqlite3.Error:
@@ -200,11 +278,16 @@ def _embed_cache_write_batch(world: str, new_vectors: dict, quantized: dict | No
             rows = [(k, json.dumps(embeddings.vector_to_json(v))) for k, v in new_vectors.items()]
         try:
             with conn:
-                conn.executemany(f"INSERT OR REPLACE INTO {conn.table}(key, vec) VALUES (?, ?)", rows)
+                conn.executemany(f"INSERT INTO {conn.table}(key, vec) VALUES (?, ?)"
+                                 " ON CONFLICT(key) DO UPDATE SET vec=excluded.vec", rows)
             return
+        except OSError as exc:
+            _stop_if_cache_full(exc)
+            raise
         except sqlite3.DatabaseError as exc:
-            # ページ破損は書込で初めて発覚する。書込側が 1 回だけ作り直す。OperationalError（ENOSPC・ロック・権限）は破損ではないので消さずに伝播する
-            if attempt == 0 and not isinstance(exc, sqlite3.OperationalError):
+            _stop_if_cache_full(exc)
+            # ページ破損は書込で初めて発覚する。書込側が 1 回だけ作り直す。それ以外（制約違反・ENOSPC・ロック・権限・原因不明）は消さずに伝播する
+            if attempt == 0 and _is_corrupt(exc):
                 conn.close()
                 base._embed_log.warning("es_index: embed キャッシュDBが壊れているため作り直す（world=%s・%s）",
                                    world, type(exc).__name__)
@@ -237,6 +320,7 @@ def _live_keys_reset(world: str) -> None:
             conn.execute("DROP TABLE IF EXISTS live")
             conn.execute(_LIVE_DDL)
     except sqlite3.Error as exc:
+        _stop_if_cache_full(exc)
         raise OSError(str(exc)) from exc
     finally:
         conn.close()
@@ -255,6 +339,7 @@ def _live_keys_add(world: str, keys) -> None:
             conn.execute(_LIVE_DDL)
             conn.executemany("INSERT OR IGNORE INTO live(key) VALUES (?)", rows)
     except sqlite3.Error as exc:
+        _stop_if_cache_full(exc)
         raise OSError(str(exc)) from exc
     finally:
         conn.close()
@@ -293,6 +378,10 @@ def _prune_embed_cache(world: str, valid_keys=None) -> None:
         # DB が存在するのに接続できない（権限・ロック・破損）＝障害。OSError で打ち切らせる（黙って戻ると新しい索引の作成へ進んでしまう）
         raise OSError(f"embed cache DB へ接続できません（world={world}）")
     try:
+        if _has_ocr(conn):
+            with conn:
+                conn.execute(_LIVE_DDL)
+                conn.execute("INSERT OR IGNORE INTO live(key) SELECT key FROM ocr_keys")
         has_live = _first_row(conn, "SELECT 1 FROM live LIMIT 1") is not None   # 表が無ければ、生きている鍵は 1 件も溜まっていない
         if not has_live and not _has_kept(conn):
             conn.close()
@@ -412,7 +501,7 @@ def _chunk_key(ec: dict, text: str) -> str:
 
 
 def _embed_cache_delete_keys(world: str, keys: list) -> int:
-    """埋め込みのキャッシュから `keys` を消す（best-effort・消した件数）。"""
+    """埋め込みのキャッシュから `keys` を消す（best-effort・消した件数）。OCR の断片の鍵（`ocr_keys`）は消さない。"""
     if not keys:
         return 0
     conn = _embed_cache_connect(world, create=False)
@@ -420,11 +509,13 @@ def _embed_cache_delete_keys(world: str, keys: list) -> int:
         return 0
     n = 0
     try:
+        spare = " AND key NOT IN (SELECT key FROM ocr_keys)" if _has_ocr(conn) else ""
         with conn:
             for chunk in _sql_chunks(list(keys)):
                 placeholders = ",".join("?" * len(chunk))
-                n += conn.execute(f"DELETE FROM {conn.table} WHERE key IN ({placeholders})", chunk).rowcount
+                n += conn.execute(f"DELETE FROM {conn.table} WHERE key IN ({placeholders}){spare}", chunk).rowcount
     except sqlite3.Error:
+        n = 0  # 途中まで消した分もロールバックで戻っている
         base._embed_log.warning("es_index: 埋め込みのキャッシュのキーを消せませんでした（world=%s）", world)
     finally:
         conn.close()

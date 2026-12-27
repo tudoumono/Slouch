@@ -38,6 +38,7 @@ os.environ.setdefault("SHERPA_USE_FIXTURES", "1")
 
 from scripts.dev import codex_compat as cc   # noqa: E402  (CheckResult を共有する)
 from mcp_http_live_check import LIVE_DB, Window, _free_port, _live_dsn   # noqa: E402
+from ocr_page_live_report import _left_line, _report, _states, _tail   # noqa: E402
 
 CHECK_DB = "sherpa_ocr_page_live"
 WORLD = "ocr-page-live"
@@ -47,6 +48,7 @@ USER_PREFIX = "ocr-page-live-"
 SCAN_IMAGE = ROOT / "fixtures" / "eval" / "office_ja" / "assets" / "scan-page.png"
 DOC_FIRST, DOC_MANY, DOC_TEXT = "in/scan-a.pdf", "in/scan-b.pdf", "in/three.pdf"
 DOC_SENSITIVE, DOC_OUTSIDE = "in/credentials.pdf", "out/three.pdf"
+DOC_BACKLOG, BACKLOG_PAGES = "in/scan-z.pdf", 32   # 6b 用。ワーカーを止める時点で未着手のページを残すための量
 SCOPE = ["in"]
 TOOL = "pdf_page_ocr"
 OBSERVATION_MARK = "AI画像観測"   # 完了の結果の observation_kind の先頭（OCR の文字であることの印）
@@ -143,6 +145,7 @@ def _build_corpus(src: Path, pages: int) -> None:
 
     scan(DOC_FIRST, 2, "A")
     scan(DOC_MANY, pages, "B")
+    scan(DOC_BACKLOG, BACKLOG_PAGES, "Z")
     for rel in (DOC_TEXT, DOC_SENSITIVE, DOC_OUTSIDE):
         three_page_pdf(src / rel)
 
@@ -298,10 +301,6 @@ def _published(rel: str) -> bool:
                 and all(r["status"] in TERMINAL for r in rows))
 
 
-def _states(rows: list[dict]) -> str:
-    return "・".join(f"{s} {sum(1 for r in rows if r['status'] == s)}" for s in sorted({r["status"] for r in rows})) or "なし"
-
-
 def _observation_texts(rel: str) -> list[str] | None:
     """その文書の grep 用の OCR の平文の本文の行（見出しを除く）。平文が無ければ None。"""
     from sherpa import worlds
@@ -332,10 +331,6 @@ def _run(cmd: list[str], *, timeout: float = 120, env: dict | None = None) -> su
         return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env, check=False)
     except (OSError, subprocess.TimeoutExpired) as e:
         return subprocess.CompletedProcess(cmd, 255, "", f"{type(e).__name__}: {e}")
-
-
-def _tail(text: str, lines: int = 3) -> str:
-    return " | ".join(text.strip().splitlines()[-lines:])[:400]
 
 
 def _dev_pg_network() -> tuple[str | None, str]:
@@ -608,12 +603,26 @@ def _page_rows(rel: str, page: int) -> list[dict]:
     return [r for r in _jobs(rel) if r["route_input_id"] in ids]
 
 
-def _check_no_worker(ctx: Ctx, key: str, note: str = "") -> None:
-    """ワーカーが動いていない状態で頼むと `ocr_worker_unavailable` で、仕事の行が増えず・急ぎも立たない。"""
+def _untouched_page() -> int | None:
+    """`DOC_BACKLOG` の、OCR の対象で一度も着手されていないページ（後ろから探す）。無ければ None。
+
+    守ること: ワーカーを止めた後に呼ぶ（動いている間は、選んだ後に読まれうる）。
+    """
+    from sherpa.ingest import ocr_page_target
+    for page in range(BACKLOG_PAGES, 0, -1):
+        if ocr_page_target.page_target(WORLD, DOC_BACKLOG, page).status != ocr_page_target.FOUND:
+            continue
+        if all(r["status"] not in TERMINAL and not r["attempts"] for r in _page_rows(DOC_BACKLOG, page)):
+            return page
+    return None
+
+
+def _check_no_worker(ctx: Ctx, key: str, note: str = "", doc_id: str = DOC_FIRST, page: int = 1) -> None:
+    """ワーカーが動いていない状態で未処理のページを頼むと `ocr_worker_unavailable` で、仕事の行が増えず・急ぎも立たない。"""
     st = _open_key(key, ctx.tmp)
     try:
         before = _rush_marks(_jobs())
-        call = _ocr(ctx.port, st, DOC_FIRST, 1)
+        call = _ocr(ctx.port, st, doc_id, page)
         after = _rush_marks(_jobs())
     finally:
         _close_keys([st])
@@ -796,8 +805,13 @@ def _with_worker(ctx: Ctx) -> None:
     stale = _wait(lambda: not ocr_jobs.worker_availability_summary(profile, stale_seconds=60)["available"], limit, 1.0)
     if stale is None:
         ctx.result("6b_stopped", False, f"止めてから {limit:.0f} 秒たっても、生存の記録が使える扱いのままです")
-    else:
-        _check_no_worker(ctx, "6b_stopped", f"止めてから使えない扱いになるまで {stale:.0f} 秒・")
+        return
+    page = _untouched_page()   # 読み終えたページは、止めた後も保存した結果が返るのが正しい
+    if page is None:
+        ctx.result("6b_stopped", None, f"止めた時点で {DOC_BACKLOG} に未着手のページが残っていないので確かめられません")
+        return
+    _check_no_worker(ctx, "6b_stopped", f"止めてから使えない扱いになるまで {stale:.0f} 秒・未着手の {DOC_BACKLOG} の {page} ページ目・",
+                     DOC_BACKLOG, page)
 
 
 # ---------------------------------------------------------------------------
@@ -899,26 +913,6 @@ def _as_interrupt(_signum, _frame) -> None:
     """SIGTERM・SIGHUP を Ctrl-C と同じ扱いにする（2 度目からは無視する）。"""
     _on_stop_signals(signal.SIG_IGN)
     raise KeyboardInterrupt
-
-
-def _left_line(left: list[str]) -> str:
-    return f"片付け: {'残した物なし' if not left else '残った物 → ' + '・'.join(left)}"
-
-
-def _report(results: list, left: list[str], blockers: list[str], rehearse: bool) -> int:
-    print("\n== まとめ ==")
-    order = {"OK": 0, "NG": 0, "未確認": 0}
-    for r in sorted(results, key=lambda r: r.key):
-        mark = "OK" if r.ok else ("未確認" if r.ok is None else "NG")
-        order[mark] += 1
-        print(f"[{mark}] {r.label}")
-    for b in blockers:
-        print(f"本物の OCR のワーカーを起こせない理由: {b}")
-    print("\n" + _left_line(left))
-    note = "（予行＝偽の推論。本物の OCR の確かめではありません）" if rehearse else ""
-    print(f"\n{'NG があります' if order['NG'] else 'NG なし'}・OK {order['OK']}・NG {order['NG']}・未確認 {order['未確認']}"
-          f"（時間とメモリの数字は合否にしない）{note}")
-    return 1 if order["NG"] or left else 0
 
 
 def main() -> int:

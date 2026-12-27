@@ -5,7 +5,7 @@ import logging
 
 from ... import build_marks, corpus_docs, es_publish, store, webhooks, worlds; from ...es import base as es_base, freshness, indices
 from .. import background, graph, replace_guard, scan_backfill, ocr_text_sync, scan_pdf_ocr_status, world_neo4j
-from .. import es_reflect, failure_reasons
+from .. import es_reflect, failure_reasons, source_guard
 from . import stage_progress, summaries, es_step, failed_list, graph_reflect
 
 # MD 変換（取り込み進行ログ）は専用ログ（sherpa.ingest.convert）へまとめる（`sherpa/log_setup.py`・`derived/base.py` と同じ系統）
@@ -236,13 +236,15 @@ def _finish_unchanged(sr, sig, manifest, es_summary, refresh_outcome, refresh_fa
     return {"world": world, "changed": False, "status": "unchanged", "ledger": 0}
 
 
-def fill_only(sr, sig, manifest, previous, row):
+def fill_only(sr, snapshot, record, row):
     """公開中の本文を変えず、同じ原本と索引で不足しているベクトルだけを補う。"""
     world = sr.world
     with store.world_lock(world):
         sr.stage_writer.start("es_index")
         sr.progress("es_index")
-        allowed = sig == previous and replace_guard.can_fill(row, sig)
+        sig = record.get("last_sig")
+        manifest = source_guard.fill_sources(world, snapshot, record)
+        allowed = manifest is not None and replace_guard.can_fill(row, sig)
         if not allowed:
             fill = {"error": "fill_stale"}
         elif not es_base.available():

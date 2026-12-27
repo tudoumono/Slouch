@@ -61,6 +61,31 @@ def _fresh_settings(world: str) -> dict:
         return current_settings(world)
 
 
+def fill_sources(world, snapshot, record):
+    """補充は公開済みの原本だけを照合する。追加分は次の取り込みに残す。"""
+    from ..publication import binding, manifest
+
+    live = binding.current(world) or {}
+    previous = record.get("last_sig")
+    if not previous or live.get("sig") != previous or live.get("status") != "ready" or resolve_settings.pending(record):
+        return None
+    if not snapshot.scan or not snapshot.scan.walk.complete:
+        return None
+    if manifest.reading_conditions(world, snapshot.scan.walk.root) != live.get("access"):
+        return None
+    sig, files = snapshot
+    expected = live.get("verified_source_sig", previous)
+    if sig == expected:
+        return files
+    published = record.get("last_manifest")
+    if not published or not published.keys() < files.keys():
+        return None
+    selected = {name: files[name] for name in published}
+    if manifest.matches_settings(selected, resolve_settings.signature_of(world), expected):
+        return selected
+    return None
+
+
 def verify(row: ReplaceRow, item: str | None, *, docs=None) -> None:
     """行が確定した原本と、`item` の設定の値（`None` なら行を消す直前の全部）が、今も同じか確かめる。違えば `SourceChanged`。
     ①消す仕事・掃除の行と、原本をまだ確定していない行は確かめない ②行は読み直して今の値で比べる（持っている行は確定の前のものかもしれない）
@@ -73,7 +98,13 @@ def verify(row: ReplaceRow, item: str | None, *, docs=None) -> None:
     cur = replace_rows.read_row(row.id)
     if cur is None or cur.kind != "build" or cur.source_state != "fixed":
         return
-    if cur.doc:
+    if cur.settings.get("_fill_only"):
+        with resolve_settings.unpinned(), scope_infer.fresh_walk_scope():
+            record = store.get_world(cur.world) or {}
+            if cur.source_sig != record.get("last_sig") or fill_sources(
+                    cur.world, source_scan.world_state(cur.world), record) is None:
+                raise SourceChanged(f"補充対象の原本が変わりました: world={cur.world}")
+    elif cur.doc:
         if not read_ok(cur, cur.doc):
             raise SourceChanged(f"原本が変わりました: world={cur.world} rel={cur.doc}")
     else:

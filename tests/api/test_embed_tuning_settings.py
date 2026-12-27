@@ -9,6 +9,7 @@ from test_system_settings import _ADMIN, _clean_system_settings, _put, admin, ad
 
 @pytest.mark.parametrize("body", [
     *[{"embed_request_timeout_s": b} for b in (0, 9, 601, True, "60", 1.5)],
+    *[{key: b} for key in ("ollama_embed_dim", "infinity_embed_dim") for b in (0, 63, 4097, True, "512", 1.5)],
     *[{"embed_batch_size": b} for b in (0, -1, 201, True, "50", 1.5)],
 ])
 def test_out_of_range_is_422_and_not_stored(admin, body):
@@ -32,3 +33,15 @@ def test_ollama_embed_url_saves_shows_effective_and_rejects_bad_format(admin):
     ep = _put(admin, {"ollama_embed_url": "http://10.9.9.7:11434"}).json()["embed_provider"]
     assert ep["ollama_embed_url"] == ep["ollama_embed_url_effective"] == "http://10.9.9.7:11434"
     assert _put(admin, {"ollama_embed_url": ""}).json()["embed_provider"]["ollama_embed_url"] is None
+
+
+def test_local_embed_dimensions_are_independent(admin):
+    dims = {"ollama_embed_dim": 64, "infinity_embed_dim": 4096}
+    response = _put(admin, dims)
+    assert response.status_code == 200, response.text
+    view = admin.get(_ADMIN).json()
+    assert all(view[key] == value for key, value in dims.items())
+    assert view["embed_dim"]["configured"] is None
+    view = _put(admin, {"ollama_embed_dim": None}).json()
+    assert view["ollama_embed_dim"] is None and view["infinity_embed_dim"] == 4096
+    assert _put(admin, {"infinity_embed_dim": None}).json()["infinity_embed_dim"] is None

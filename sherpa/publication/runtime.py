@@ -1,11 +1,12 @@
 """管理操作から既存の取り込み・検索経路を使う。"""
 from __future__ import annotations
 
-import shutil
+import tempfile
+from pathlib import Path
 
 from fastapi import HTTPException
 
-from sherpa import embed_config, es_publish, scope_sel, store, worlds
+from sherpa import disk_estimate, embed_config, es_publish, scope_sel, store, worlds
 from sherpa.es import indices, missing_vectors
 from sherpa.ingest import source_guard, world_neo4j, world_neo4j_meta
 from sherpa.store import failed_docs
@@ -21,14 +22,19 @@ def _size(world):
     return size, cached
 
 
+def _local_sizes(world):
+    root = worlds.derived_dir(world)
+    cached = storage.size(worlds.semantic_dir(world))
+    return 2 * (storage.size(root) - cached), cached
+
+
 def capacity(world, data):
     with binding.select(world, data["live"]):
-        root = worlds.derived_dir(world).resolve()
-        while not root.exists():
-            root = root.parent
-        free = shutil.disk_usage(root).free
-        size, cached = _size(world)
-    return {"free_bytes": free, "required_bytes": max(64 << 20, size * 2 + cached),
+        disk = disk_estimate.fs_of(worlds.derived_dir(world))
+        cache_disk = disk_estimate.fs_of(worlds.semantic_dir(world))
+        derived, cached = _local_sizes(world)
+    return {"free_bytes": disk.free if disk.key else None,
+            "required_bytes": max(64 << 20, derived + (cached + es_publish.MIN_FREE_BYTES if disk.key == cache_disk.key else 0)),
             "shared_bytes": cache.shared_bytes(world, data) if data.get("standby") else 0}
 
 
@@ -81,9 +87,40 @@ def inspect_slot(world, slot):
     return info
 
 
-def check_index_space(world, live, slot):
+def _check_disks(world, slot, derived, cached, temporary, need, free):
+    with binding.select(world, slot):
+        paths = [(worlds.derived_dir(world), derived, False), (worlds.semantic_dir(world), cached, True),
+                 (Path(tempfile.gettempdir()), temporary, False)]
+    groups = {}
+    for path, size, is_cache in paths:
+        fs = disk_estimate.fs_of(path)
+        if fs.key is None:
+            raise HTTPException(503, "構築先の空き容量を確認できません。")
+        available, growth, reserve = groups.get(fs.key, (fs.free, 0, False))
+        groups[fs.key] = min(available, fs.free), growth + size, reserve or is_cache
+    es = disk_estimate.local_es_filesystem()
+    if es:
+        free = min(es.free, free)
+    if free < need:
+        raise HTTPException(507, "検索索引の空き容量が不足しています。")
+    uncertain = False
+    for key, (available, growth, reserve) in groups.items():
+        required = growth + (es_publish.MIN_FREE_BYTES if reserve else 0)
+        if available < required:
+            raise HTTPException(507, "派生物・埋め込み・一時領域の空き容量が不足しています。")
+        if min(available, free) < need + growth:
+            if es and es.key == key:
+                raise HTTPException(507, "同じディスク上の検索索引と構築用データの空き容量が不足しています。")
+            if not es:
+                uncertain = True
+    if uncertain:
+        raise HTTPException(503, "検索索引と構築先が同じディスクか確認できず、同じ場合は容量が不足します。")
+
+
+def check_index_space(world, live, slot, items=None):
     with binding.select(world, live):
         current = indices.store_bytes(world)
+        derived, cached = _local_sizes(world)
     with binding.select(world, slot):
         existing = indices.store_bytes(world)
     free = indices._es_free_bytes()
@@ -92,19 +129,60 @@ def check_index_space(world, live, slot):
     old_dim = live["settings"].get("dimensions")
     new_dim = slot["settings"]["dimensions"]
     scale = max(1, new_dim / old_dim) if old_dim else 1
-    need = es_publish.space_need(max(existing, int(current * scale)))
+    estimate = disk_estimate.manifest_needs(items or {}, new_dim)
+    need = max(es_publish.space_need(max(existing, int(current * scale))),
+               es_publish.space_need(0, estimate["es"]))
     if free < need:
         raise HTTPException(507, f"検索索引の空き容量が約{(need - free) / 2**30:.2f} GB 不足しています。")
+    _check_disks(world, slot, max(derived, estimate["derived"]), max(int(cached * scale), estimate["embed"]),
+                 estimate["tmp"], need, free)
 
 
-def preflight(world, slot, actor, live):
+def preflight(world, slot, actor, live, items):
+    # 公開中の B の差分の取り込みは、これまでどおり止めない
+    if slot["slot"] == "B" and live["slot"] != "B":
+        missing = storage.missing_ocr_columns(world)
+        if missing:
+            raise HTTPException(409, "待機側の OCR の台帳が古い形式のため構築できません。データベースの移行が必要です。"
+                                     f"足りない列: {', '.join(missing)}")
     with binding.select(world, slot):
         ec = embed_config.cfg()
         if not ec or not ec.get("dim"):
             raise HTTPException(409, "埋め込みモデルを使用できません。接続先を確認してください。")
         slot["settings"]["dimensions"] = ec["dim"]
-    check_index_space(world, live, slot)
+    check_index_space(world, live, slot, items)
     verify_target(world, slot, actor, False)  # これから作るので、前の索引とは照合しない
+
+
+def _prepare_ocr(world, slot):
+    """待機側で、公開中の側の OCR の結果を使い回せるようにし、切り替え後に進める展開を積む。`slot` を選んだ中で呼ぶ。
+
+    待機側の構築では `full_run` が展開を積まない。ここで積まないと、切り替えた後に OCR の記録が 1 件もできない。
+    """
+    from sherpa.ingest import derived_generation, ocr_engine
+    from sherpa.ingest.derived import ocr_routes
+    from sherpa.ingest.runs import ocr_catchup
+    from sherpa.store import ocr_standby
+
+    from . import state
+
+    live = (state.read(world) or {}).get("live")
+    if not live or live["slot"] == slot["slot"]:
+        raise HTTPException(409, "公開中の検索データを確認できないため、OCR の結果を引き継げません。")
+    storage.carry_ocr_results(world, live, slot)
+    if not ocr_routes.ocr_enabled():
+        return
+    sig = (store.get_world(world) or {}).get("last_sig")
+    # 作り直しでは同じ署名の展開が済んでいることがあるので、必ず先頭から積む。
+    # 振り分けの版の印は書かない（振り分けの作成に失敗した文書があれば、次の取り込みに積み直させる）
+    accepted = False
+    if sig:
+        with binding.exclusive(world, slot["slot"]):    # 構築の操作が既に取っていれば、取り直さない
+            ocr_standby.rewind_idle_refresh_run(
+                world, derived_generation.generation_id_for(sig), ocr_engine.profile_hash())
+            accepted = ocr_catchup._enqueue_ocr_refresh(world, sig, force=True)
+    if not accepted:
+        raise HTTPException(409, "OCR の展開を受け付けられませんでした。もう一度構築してください。")
 
 
 def build(world, slot, action, actor):
@@ -122,6 +200,8 @@ def build(world, slot, action, actor):
         slot["metrics"] = {k: metrics.get(k) or 0 for k in ("embedded", "reused", "vectors_missing")}
         if metrics.get("error"):
             raise HTTPException(409, "検索索引の作成に失敗しました。")
+        if slot.get("status") == "building":     # `full_run` が展開を積まない条件と同じ
+            _prepare_ocr(world, slot)
 
 
 def delete(world, slot):

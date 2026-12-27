@@ -5,7 +5,7 @@ Web アプリは取り込みを動かさず、`ingest_runs` に queued の依頼
 OS へ返しにくいため、重い処理のたびにプロセスごと捨てて全部戻す）。起動し直すのは見張りのスクリプト
 （`scripts/run-ingest-worker.sh`・systemd の `sherpa-ingest.service`）。
 ① 起動 → ② 持ち主の居ない extracting の run を中断へ格下げ → ③ 中断した取り込みの再開依頼 →
-④ 待機（短い間隔で確認・版の違う依頼しか無ければ waiting_version。依頼が無いあいだは公開した OCR 観測を反映する回を、たまった数か待った時間で積む）→
+④ 待機（短い間隔で確認・版の違う依頼しか無ければ waiting_version。依頼が無いあいだは公開した OCR を少しずつ検索へ反映する）→
 ⑤ 1 件拾って実行 → LLM 成形の後追い → ⑥ 終了。
 停止要求（SIGTERM）は処理中の 1 件の区切りで止まり、次の起動で続きから再開する。
 設計: docs/design/operations.md「取り込みワーカーと版の照合」
@@ -31,6 +31,7 @@ POLL_SEC = 2.0                 # 待機中に依頼を確かめる間隔（env `
 RESUME_RECHECK_SEC = 30.0      # 起動の直後に間に合わなかった中断 run を拾い直す時刻
 METAFILE_FIRST_DELAY_SEC = 60.0
 METAFILE_INTERVAL_SEC = 300.0
+OCR_FOLLOWUP_FIRST_DELAY_SEC = 15.0
 FOLLOWUP_CHECK_SEC = 2.0       # LLM 成形の途中で「待っている依頼があるか」を確かめる間隔
 
 _terminate = threading.Event()   # SIGTERM／SIGINT で立つ
@@ -104,6 +105,7 @@ class _Beat:
 def run_claimed(claimed: ClaimedRun) -> None:
     """拾った依頼 1 件を実行する。想定外の例外はここで捕まえ、終端に届かなかった run は failed へ落とす（最外周のセーフティネット）。
     入れ替えを続けられない例外（`ReplaceAborted`）は回を failed で終え、`interrupted` は行の lock を失ったときだけ立てる。回の lock は最後に接続を閉じて外す。
+    操作の外まで届いた停止要求（`StopRequested`）は中断として閉じる。空きの不足（`LowDiskStop`）は、`stop_reason` の無い中断にすると自動で再開されるため含めない。
     拾った行が消す仕事（`kind='delete'`）なら、依頼の操作に関わらず消去を実行する（途中で止まった消去を「更新」で作り直さない）。
     """
     row = claimed.run
@@ -111,14 +113,19 @@ def run_claimed(claimed: ClaimedRun) -> None:
     proxy_bypass.apply()
     background.bind_run(run_id)
     drop = None
+    stopped = False
     try:
         held = replace_guard.row_for_run(world, run_id)
         if held is not None and held.kind == "delete":
             op = "delete"
         jobs.run_job(op, world, row.get("payload"), run_id)
-    except Exception:
-        _log.warning("取り込みの実行が未捕捉の例外で終了しました: world=%s op=%s run_id=%s",
-                     world, op, run_id, exc_info=True)
+    except Exception as e:
+        stopped = isinstance(e, background.StopRequested) and not isinstance(e, background.LowDiskStop)
+        if stopped:
+            _log.info("停止要求により取り込みを中断しました: world=%s op=%s run_id=%s", world, op, run_id)
+        else:
+            _log.warning("取り込みの実行が未捕捉の例外で終了しました: world=%s op=%s run_id=%s",
+                         world, op, run_id, exc_info=True)
         try:
             drop = replace_guard.refused_check(replace_guard.row_for_run(world, run_id), run_id)
         except Exception:
@@ -135,7 +142,8 @@ def run_claimed(claimed: ClaimedRun) -> None:
         # 操作が terminal 化しなかった行（status='extracting' のまま）だけ failed へ落とす
         try:
             if store.fail_close_if_extracting(
-                    run_id, reason="background_worker_exited_without_terminal_status", drop=drop):
+                    run_id, reason="stop_requested" if stopped else "background_worker_exited_without_terminal_status",
+                    interrupted=stopped, drop=drop):
                 _log.warning("取り込みが run を terminal 化せずに終了したため failed へ格下げしました: "
                              "world=%s op=%s run_id=%s", world, op, run_id)
                 try:
@@ -205,6 +213,9 @@ def _run_followups(version: str | None, beat: _Beat) -> None:
                 from ..publication import updates
                 updates.run(world, "followup", lambda: rag_rewrite.llm_render_pass(world, should_stop=_should_stop))
         except background.LowDiskStop as e:
+            if e.free_bytes is None:
+                _log.warning("LLM 成形の後追いを停止しました（自動では繰り返しません）: world=%s %s", world, e)
+                continue
             _log.warning("LLM 成形の後追いをディスクの空き不足で止めました（自動では繰り返しません。空きを作って「更新」を押してください）: world=%s %s", world, e)
         except (ReplaceAborted, Exception) as e:
             _log.warning("LLM 成形の後追いが失敗しました: world=%s", world, exc_info=True)
@@ -225,6 +236,25 @@ def _metafile_pass() -> bool:
     return False
 
 
+def _ocr_followup_pass(version: str | None, beat: _Beat) -> float:
+    """公開した OCR の検索への反映を 1 区切り進め、次に行うまでの秒数を返す。待っている・実行中の取り込みがあれば進めない。"""
+    from . import ocr_followup
+
+    def _should_stop() -> bool:
+        # ほかのワーカーの取り込みも、公開先の読み取りを持って断らせないように譲る
+        return (_terminate.is_set() or any(store.count_queued_runs(version))
+                or bool(store.list_claimants_of_extracting_runs()))
+
+    try:
+        if _should_stop():
+            return ocr_followup.IDLE_SEC
+        return ocr_followup.run_pass(
+            should_stop=_should_stop, on_start=lambda world: beat.set_state("running", world=world, label="OCR の検索への反映"))
+    except Exception as e:
+        _log.warning("OCR の検索への反映に失敗しました（間隔を空けて再試行）: %s", type(e).__name__)
+        return ocr_followup.BLOCKED_SEC
+
+
 def _resume() -> None:
     from . import resume
     try:
@@ -239,6 +269,7 @@ def _wait_and_process(worker_id: str, version: str | None, beat: _Beat) -> bool:
     started = time.monotonic()
     resume_at = started + RESUME_RECHECK_SEC
     meta_at = started + METAFILE_FIRST_DELAY_SEC
+    ocr_at = started + OCR_FOLLOWUP_FIRST_DELAY_SEC
     while not _terminate.is_set():
         try:
             if process_one(worker_id, version, beat):
@@ -256,6 +287,8 @@ def _wait_and_process(worker_id: str, version: str | None, beat: _Beat) -> bool:
             if _metafile_pass():
                 return True
             meta_at = time.monotonic() + METAFILE_INTERVAL_SEC
+        if now >= ocr_at:
+            ocr_at = time.monotonic() + _ocr_followup_pass(version, beat)
         _terminate.wait(poll)
     return False
 

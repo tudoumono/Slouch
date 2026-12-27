@@ -14,7 +14,6 @@ import json
 import logging
 import os
 import stat
-import posixpath
 import re
 import time
 from dataclasses import dataclass
@@ -34,6 +33,7 @@ EXCLUDED_ERROR_CODE = "path_excluded"
 # 除外されたファイルから作られる生成物の接尾。書く側（取り込み・公開の差し替え・PDF のページ画像・OCR の平文）と同じ定数
 # （`derived_suffixes`）から作る。ここに名前を書かない。
 from . import derived_suffixes, mcp_context  # noqa: E402
+from .path_rules_match import normalize_scope as _normalize_scope, under as _under  # noqa: E402
 
 DERIVED_SUFFIXES = derived_suffixes.ALL
 MAX_RULES_PER_WORLD = 500
@@ -76,23 +76,6 @@ def normalize_path(raw) -> str:
     if not s or any(part in ("", ".", "..") for part in s.split("/")):
         raise PathRulesError("場所は資料フォルダからの相対で指定してください")
     return s
-
-
-def _normalize_scope(scope_paths) -> list:
-    """`scope.normalize_scope_paths` と同じ（strip・空除去・重複排除）。循環 import を避けて複製している。"""
-    out: list = []
-    for x in scope_paths or []:
-        s = (x or "").strip().strip("/")
-        if s and s not in out:
-            out.append(s)
-    return out
-
-
-def _under(rel: str, paths) -> bool:
-    rp = (rel or "").strip("/")
-    if "//" in rp or "/./" in rp or rp.startswith(("./", "..")) or "/.." in rp or rp.endswith("/."):
-        rp = posixpath.normpath(rp).lstrip("/")  # `A/./B` や `A/../B` で除外を迂回させない
-    return any(rp == p or rp.startswith(p + "/") for p in paths)
 
 
 def validate_entries(entries) -> list[Rule]:
@@ -309,10 +292,11 @@ _TYPE_CACHE: dict = {}
 
 def detect_target_type(world: str, path: str) -> str:
     """`path` が資料フォルダの中で実際にファイルかフォルダかを調べる（"file"／"folder"。確かめられなければ ""）。
-    原本のツリー、取り込みの展開先、取り込みの台帳の順に見る。拡張子の有無は種別の代わりに使わない。"""
+    原本のツリー、取り込みの展開先、取り込みの台帳の順に見る。拡張子の有無は種別の代わりに使わない。
+    守ること: 公開の可否（`sources.available`）に依存しない。原本の一致確認がこの結果を含む規則の写しを照合するため、依存すると循環する。"""
     from . import doc_ledger, worlds
     parts = path.split("/")
-    for base in (worlds.world_dir(world), worlds.archives_dir(world)):
+    for base in (worlds.world_dir(world), worlds.archives_storage_dir(world)):
         if not base:
             continue
         p = os.path.join(str(base), *parts)

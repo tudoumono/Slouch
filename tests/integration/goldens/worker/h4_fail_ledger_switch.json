@@ -60,6 +60,16 @@
   },
   {
    "call": "es",
+   "method": "POST",
+   "path": "/sherpa-kb-golden_worker-f6a3dc787c-g<GEN>/_search?scroll=1m"
+  },
+  {
+   "call": "es",
+   "method": "DELETE",
+   "path": "/_search/scroll"
+  },
+  {
+   "call": "es",
    "method": "PUT",
    "path": "/sherpa-kb-golden_worker-f6a3dc787c-g<GEN>/_settings"
   },
@@ -763,7 +773,7 @@
       "chunk_lines": 40,
       "embed": null,
       "human": "renderer=human-md-renderer-v11;docx=docx-ooxml-v10;xlsx=xlsx-ooxml-v9",
-      "mapping": "15"
+      "mapping": "16"
      },
      "graph": {
       "analyzers": "(11, (('cobol', 4, ('.cbl', '.cob', '.cobol')), ('copybook', 2, ('.copybook', '.cpy')), ('jcl', 2, ('.jcl',)), ('java', 5, ('.java',)), ('properties', 1, ('.properties',)), ('yaml_config', 1, ('.yaml', '.yml')), ('xml_config', 3, ('.xml',)), ('sql', 4, ('.sql',)), ('c', 6, ('.c', '.h', '.pc', '.sqc')), ('csharp', 4, ('.cs',)), ('jsp', 3, ('.jsp', '.jspf', '.jspx', '.tag', '.tagx')), ('html', 2, ('.htm', '.html', '.xhtml')), ('js', 3, ('.js', '.mjs')), ('css', 2, ('.css',)), ('shell', 3, ('.bash', '.bat', '.cmd', '.ksh', '.sh', '.zsh')), ('vb', 4, ('.bas', '.cls', '.ctl', '.frm', '.vb', '.vbs')), ('sample_ext:dummy', 1, ('.sampleext',))), (('spring:java', 3, ('java',), (), 100), ('xml:mybatis', 1, ('xml_config',), ('mybatis_mapper',), 100), ('xml:spring', 1, ('xml_config',), ('spring_beans',), 100), ('xml:struts', 1, ('xml_config',), ('struts',), 100)))",

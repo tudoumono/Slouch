@@ -10,7 +10,7 @@ from pathlib import Path
 
 from ... import derived_suffixes, json_io
 from ...store.replace_rows import ReplaceRow
-from .. import derived_numbers, derived_swap
+from .. import background, derived_numbers, derived_swap
 from ..office_observation import record_figure_notes, split_drops  # noqa: F401
 from . import base, arms_state, sigs, human_refresh, evidence_build, conv_cache
 
@@ -415,7 +415,10 @@ def _render_refreshed_rag(counts: _RefreshCounts, rp: Path, rel: str, actual: Pa
         counts.observation_failures.extend(
             {"doc": rel, "reason": r} for r in record_figure_notes(dr, rel, {}, drops, refresh=True))
         counts.rag_generated += 1
-    except OSError:
+    except background.LowDiskStop:
+        raise
+    except OSError as exc:
+        base._stop_if_disk_full(exc)
         counts.rag_failed += 1
         counts.rag_failures.append({"doc": rel, "reason": "write_failed"})
         return False
@@ -603,7 +606,8 @@ def _rebuild_rag_one(counts: _RefreshCounts, evidence_path: Path, rel: str, sour
         counts.observation_failures.extend(
             {"doc": rel, "reason": r} for r in record_figure_notes(dr, rel, {}, drops, refresh=True))
         counts.generated += 1
-    except OSError:
+    except OSError as exc:
+        base._stop_if_disk_full(exc)
         counts.failed += 1
         counts.failures.append({"doc": rel, "reason": "write_failed"})
         rel_ok = False

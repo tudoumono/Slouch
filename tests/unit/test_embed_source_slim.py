@@ -20,7 +20,7 @@ def test_mapping_flushes_and_merges_often_only_when_vectors_enabled():
     with_vec = indices._mapping(512, "standard")["settings"]["index"]
     assert with_vec["translog.flush_threshold_size"] == "256mb"
     assert with_vec["merge.policy.segments_per_tier"] == with_vec["merge.policy.max_merge_at_once"] == 4
-    assert indices._mapping(None, "standard")["settings"]["index"] == {"refresh_interval": "-1"}
+    assert indices._mapping(None, "standard")["settings"]["index"] == {"refresh_interval": "-1", "codec": "best_compression"}
 
 
 @pytest.mark.parametrize("raw,model,expected", [

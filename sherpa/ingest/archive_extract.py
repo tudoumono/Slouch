@@ -14,16 +14,19 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 import shutil
 import tarfile
 import zipfile
+import zlib
 from pathlib import Path
 
 from .. import file_hash, json_io, scope_infer, worlds
 from ..store import replace_rows
 from ..store.replace_rows import ReplaceRow
-from . import substage, text_kind
+from . import background, substage, text_kind
+from .derived import base as derived_base
 from .run_flags import archive_sync_errors
 
 _log = logging.getLogger("sherpa.ingest.archive")
@@ -283,7 +286,7 @@ def extract_archive(archive_path: Path, dest_dir: Path, *, work_root: Path, rel:
     try:
         staging.mkdir(parents=True, exist_ok=True)
         summary = _extract_zip(archive_path, staging) if kind == "zip" else _extract_tar(archive_path, staging)
-    except (zipfile.BadZipFile, tarfile.TarError, EOFError):
+    except (zipfile.BadZipFile, tarfile.TarError, EOFError, zlib.error, NotImplementedError):
         _log.warning("アーカイブが壊れているため展開できませんでした: %s", archive_path, exc_info=True)
         shutil.rmtree(staging, ignore_errors=True)
         _remove_dest(dest_dir)
@@ -301,7 +304,10 @@ def extract_archive(archive_path: Path, dest_dir: Path, *, work_root: Path, rel:
     replace_rows.before_swap(row, row.world, "archives", old=[str(retired)])
     try:
         _publish_archive_staging(staging, dest_dir, retired)
-    except OSError:
+    except OSError as exc:
+        if derived_base.disk_full(exc):
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
         _log.error("展開先の入替に失敗しました: %s", dest_dir, exc_info=True)
         shutil.rmtree(staging, ignore_errors=True)
         return _empty_summary("error", "other")
@@ -329,6 +335,44 @@ def _prune_empty_ancestors(start: Path, stop: Path) -> None:
         except OSError:
             return
         cur = cur.parent
+
+
+def _archive_dest(root: Path, rel: str) -> Path:
+    # 中断記録・旧明細に含まれる相対名をそのまま削除先に使わない。
+    if not archive_kind(rel) or _safe_rel_parts(rel) != rel.split("/"):
+        raise ValueError("書庫の相対名が不正です")
+    dest = root / rel
+    if root.is_symlink() or dest.resolve() != root.resolve() / rel:
+        raise ValueError("書庫の展開先にリンクが含まれます")
+    return dest
+
+
+def _begin_archive_sync(manifest_path, archives_root, manifest, found):
+    # 容量不足後は追記できないので、差し替えに先立ち同期対象の名前だけを控える。
+    marker = manifest_path.with_suffix(".pending")
+    try:
+        pending = json.loads(marker.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        pending = []
+    if not isinstance(pending, list) or not all(isinstance(name, str) for name in pending):
+        raise ValueError("書庫の中断記録が不正です")
+    prior = set(pending or manifest)
+    # 同名の書庫がディレクトリに変わった場合、新しい展開物まで消さないよう先に片付ける。
+    for rel in prior - found.keys():
+        dest = _archive_dest(archives_root, rel)
+        if dest.exists():
+            shutil.rmtree(dest)
+        _prune_empty_ancestors(dest.parent, archives_root)
+    return marker, set(pending)
+
+
+def _unlink_manifest(manifest_path: Path) -> None:
+    """manifest を削除する。失敗は容量不足のときだけ再送出する。"""
+    try:
+        manifest_path.unlink()
+    except OSError as exc:
+        if derived_base.disk_full(exc):
+            raise
 
 
 def sync_world_archives(world_id: str, root: Path | None, *, row: ReplaceRow,
@@ -365,30 +409,42 @@ def sync_world_archives(world_id: str, root: Path | None, *, row: ReplaceRow,
         manifest.pop(key, None)
 
     found: dict[str, Path] = {}
+    rejected = {}
     try:
         listed = walk.files_for(root, strict=True) if walk is not None else None
         for rp, rel in (listed if listed is not None else scope_infer.safe_files(root, strict=True)):
             if archive_kind(rel) is not None and not text_kind.is_sensitive_doc_id(rel):
-            # 秘匿名のアーカイブは展開しない（既存の展開先は下の削除伝播が後始末する）
+                # 不正な名前を中断記録や次回の削除候補に入れない。
+                if _safe_rel_parts(rel) != rel.split("/"):
+                    rejected[rel] = {"last_sync_error": "invalid_name"}
+                    continue
                 found[rel] = rp
-    except OSError:
+    except OSError as exc:
+        if derived_base.disk_full(exc) or manifest_path.with_suffix(".pending").exists():
+            raise
         _log.warning(
             "アーカイブの列挙に失敗しました（削除の伝播はしません・前回の記録を維持・次回 sync で"
             "再試行）: world=%s", world_id, exc_info=True)
         return manifest
 
+    marker, pending = _begin_archive_sync(manifest_path, archives_root, manifest, found)
+    marked = False
     next_manifest: dict = {}
     for rel, rp in found.items():
         prev = manifest.get(rel)
-        dest = archives_root / rel
+        dest = _archive_dest(archives_root, rel)
         try:
             content_hash = file_hash.sha256_hex(rp)
-            if isinstance(prev, dict) and prev.get("content_hash") == content_hash and dest.is_dir():
+            if rel not in pending and isinstance(prev, dict) and prev.get("content_hash") == content_hash and dest.is_dir():
                 next_manifest[rel] = {k: v for k, v in prev.items() if k != "last_sync_error"}
                 continue
-        # 展開先の入替・削除は extract_archive が成否に応じて行う
+            if not marked:
+                json_io.write_text_atomic_durable(marker, json.dumps(list(found)))
+                marked = True
             summary = extract_archive(rp, dest, work_root=work_root, rel=rel, row=row)
-        except OSError:
+        except OSError as exc:
+            if derived_base.disk_full(exc) or rel in pending:
+                raise
             _log.warning(
                 "アーカイブを読めませんでした（展開先・前回の記録はそのまま維持）: %s", rp,
                 exc_info=True)
@@ -398,27 +454,25 @@ def sync_world_archives(world_id: str, root: Path | None, *, row: ReplaceRow,
                 carried["last_sync_error"] = "read_failed"
                 next_manifest[rel] = carried
             continue
-        summary["content_hash"] = content_hash
+        if summary.get("status") == "error" and dest.is_dir():
+            if rel in pending:
+                raise OSError("中断した書庫の差し替えが完了していません")
+            summary["last_sync_error"] = "swap_failed"
+        else:
+            summary["content_hash"] = content_hash
         next_manifest[rel] = summary
-
-    for rel in manifest.keys() - next_manifest.keys():          # 消えたアーカイブ（鏡＝削除伝播）
-        dest = archives_root / rel
-        if dest.exists():
-            shutil.rmtree(dest, ignore_errors=True)
-        _prune_empty_ancestors(dest.parent, archives_root)
 
     if next_manifest:
         json_io.write_json_atomic(manifest_path, {**next_manifest, "ingest_no": row.ingest_no,
                                                   "settings_sig": replace_rows.settings_sig(row, "archives")})
     elif manifest:
-        try:
-            manifest_path.unlink()
-        except OSError:
-            pass
-        if archives_root.exists():
-            shutil.rmtree(archives_root, ignore_errors=True)
+        _unlink_manifest(manifest_path)
+        if archives_root.is_dir() and not archives_root.is_symlink() and not any(archives_root.iterdir()):
+            archives_root.rmdir()
+    if marked or pending:
+        marker.unlink(missing_ok=True)
     replace_rows.after_old_removed(row, row.world, "archives")
-    return next_manifest
+    return {**next_manifest, **rejected}
 
 
 def sync_step(world_id: str, *, row: ReplaceRow, walk: scope_infer.WalkSnapshot | None = None) -> list[str | None]:
@@ -428,7 +482,12 @@ def sync_step(world_id: str, *, row: ReplaceRow, walk: scope_infer.WalkSnapshot 
     try:
         with substage.step("archive_extract", "アーカイブ（zip など）の展開を確かめています"):
             return archive_sync_errors(sync_world_archives(world_id, worlds.world_dir(world_id), row=row, walk=walk))
-    except Exception:
+    except background.LowDiskStop:
+        raise
+    except Exception as exc:
+        if isinstance(exc, OSError) and derived_base.disk_full(exc):
+            replace_rows.mark_failed(row, world_id, "archives", "archive_extract_failed")
+            raise background.LowDiskStop(None, background.DISK_SPACE_EXHAUSTED) from exc
         _log.warning("アーカイブの展開に失敗しました（取り込み自体は継続）: world=%s", world_id, exc_info=True)
         replace_rows.mark_failed(row, world_id, "archives", "archive_extract_failed")
         return [None]

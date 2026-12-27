@@ -63,7 +63,7 @@ def test_top_level_names_have_exactly_one_home():
     for m in _MODULES:
         for name in _top_level_names(m):
             assert homes.setdefault(name, m) == m, f"{name} が {homes[name]} と {m} の両方にある"
-    assert len(homes) == 218   # 定義 210・取り込んだ名前 8（うち再ランキングの rerank_hits が定義 11・取り込み 1）
+    assert len(homes) == 230   # 定義と取り込んだ名前の合計（再ランキングの rerank_hits の定義 11・取り込み 1 を含む）。grep 拡張で 218 から増えた
     loaded = {m: _part(m) for m in _MODULES}
     for name, owner in homes.items():
         others = [m for m, module in loaded.items() if m != owner and name in vars(module)]
@@ -142,4 +142,4 @@ def test_type_hints_of_the_parts_resolve_at_runtime():
             except Exception as e:
                 pytest.fail(f"{m}.{name}: {e!r}")
             checked += 1
-    assert checked == 129   # うち再ランキングの rerank_hits が 7
+    assert checked == 135   # 再ランキングの rerank_hits の 7 を含む。grep 拡張で 129 から増えた

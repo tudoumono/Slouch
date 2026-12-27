@@ -9,6 +9,11 @@ from sherpa.ingest import derived
 
 _DIR = pathlib.Path(derived.__file__).resolve().parent
 _MODULES = sorted(p.stem for p in _DIR.glob("*.py") if p.stem != "__init__")
+# 変換結果キャッシュの枠の確認（`conv_cache_integrity`）が持つ名前の全部。
+_INTEGRITY_NAMES = {
+    "_NEVER_EMPTY_SUFFIXES", "_CHUNK_ANCHOR_RE", "_Damage", "sizes_of", "find_damage", "measure", "drop_links",
+    "_parts", "_lstat", "_check_folder", "_check_folders", "_file_size", "_sidecar", "_check_recorded",
+    "_unrecorded_names", "_check_unrecorded", "_check_chunk_rows"}
 
 
 def test_siblings_are_imported_as_modules_only():
@@ -36,7 +41,8 @@ def test_top_level_names_have_exactly_one_home():
     for m in _MODULES:
         for name in _top_level_names(_DIR / f"{m}.py"):
             assert homes.setdefault(name, m) == m, f"{name} が {homes[name]} と {m} の両方にある"
-    assert len(homes) == 263
+    assert {name for name, m in homes.items() if m == "conv_cache_integrity"} == _INTEGRITY_NAMES
+    assert len(homes) == 288   # `conv_cache_integrity` の 17・ほかのモジュール 271
     loaded = {m: importlib.import_module(f"sherpa.ingest.derived.{m}") for m in _MODULES}
     for name, owner in homes.items():
         others = [m for m, module in loaded.items() if m != owner and name in vars(module)]

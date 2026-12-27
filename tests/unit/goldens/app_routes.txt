@@ -98,6 +98,7 @@ APIRoute [GET] /fs/list fs_list
 APIRoute [GET] /worlds worlds_list
 APIRoute [GET] /worlds/{wid}/status world_status
 APIRoute [POST] /worlds/{wid}/recount world_recount
+APIRoute [POST] /worlds/{wid}/ocr-followup/retry world_ocr_followup_retry
 APIRoute [POST] /worlds world_create
 APIRoute [POST] /worlds/diff world_diff_path
 APIRoute [POST] /worlds/disk-estimate world_disk_estimate
@@ -113,6 +114,8 @@ APIRoute [GET] /worlds/{wid}/graph-rebuild graph_rebuild_status
 APIRoute [POST] /worlds/{wid}/graph-rebuild graph_rebuild_start
 APIRoute [GET] /worlds/{wid}/source-recheck source_recheck_status
 APIRoute [POST] /worlds/{wid}/source-recheck source_recheck_start
+APIRoute [GET] /worlds/{wid}/resume-plan world_resume_plan
+APIRoute [POST] /worlds/{wid}/resume-plan world_resume_start
 APIRoute [POST] /ingest/rerun ingest_rerun
 APIRoute [GET] /ingest/workers ingest_workers_status
 APIRoute [GET] /ingest/runs ingest_runs_list
@@ -235,6 +238,7 @@ openapi /fs/list
 openapi /worlds
 openapi /worlds/{wid}/status
 openapi /worlds/{wid}/recount
+openapi /worlds/{wid}/ocr-followup/retry
 openapi /worlds/diff
 openapi /worlds/disk-estimate
 openapi /worlds/{wid}/file-state
@@ -246,6 +250,7 @@ openapi /worlds/{wid}/reconvert
 openapi /worlds/{wid}
 openapi /worlds/{wid}/graph-rebuild
 openapi /worlds/{wid}/source-recheck
+openapi /worlds/{wid}/resume-plan
 openapi /ingest/rerun
 openapi /ingest/workers
 openapi /ingest/runs

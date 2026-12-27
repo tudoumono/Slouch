@@ -153,9 +153,26 @@ def test_refresh_never_runs_two_index_builds_in_one_sync(_stub, monkeypatch, err
     assert summary["embedded"] == 4 and summary["error"] == (error or "index_not_confirmed")
 
 
+@pytest.fixture
+def published(_stub, monkeypatch):
+    from sherpa import path_rules
+    from sherpa.ingest import source_scan
+    from sherpa.ingest.runs import full_run
+    from sherpa.publication import binding, manifest
+
+    monkeypatch.setenv(path_rules.ENV_KEY, "{}")
+    monkeypatch.setattr(full_run, "world_state", source_scan.world_state)
+    sig, files = source_scan.world_state("w")
+    record = {"last_sig": sig, "last_manifest": files}
+    monkeypatch.setattr(store, "get_world", lambda world: record)
+    live = {"slot": "A", "settings": {}, "sig": sig, "status": "ready", "access": manifest.reading_conditions("w", _stub["wd"])}
+    with binding.select("w", live):
+        yield record, live
+
+
 @pytest.mark.parametrize("stale,remaining,expected", [(True, 0, "failed"), (None, 0, "failed"),
                                                        (False, 3, "failed"), (False, 0, "unchanged")])
-def test_explicit_fill_never_rebuilds(_stub, monkeypatch, stale, remaining, expected):
+def test_explicit_fill_never_rebuilds(_stub, published, monkeypatch, stale, remaining, expected):
     from sherpa import embedding_choice
     calls = []
     monkeypatch.setattr(base, "available", lambda: True)
@@ -188,3 +205,58 @@ def test_only_matching_interrupted_fill_resumes():
     assert not replace_guard.can_fill(fixed(settings={"_fill_only": True, "es": {}}), "sig")
     assert not replace_guard.can_fill(fixed(items={"es": "pending"}), "sig")
     assert not replace_guard.can_fill(fixed(old_things={"es": ["index"]}), "sig")
+
+@pytest.mark.parametrize("change", ["added", "removed", "modified", "access", "pending", "missing", "signature"])
+def test_fill_checks_only_published_sources(_stub, published, monkeypatch, change):
+    from sherpa import embedding_choice
+    from sherpa.ingest import source_scan
+
+    record, live = published
+    root = _stub["wd"]
+    original = root / "a.xlsx"
+    (root / "copy.xlsx").write_bytes(original.read_bytes())
+    if change == "removed":
+        original.unlink()
+    elif change == "modified":
+        original.write_bytes(b"changed")
+    elif change == "access":
+        live["access"] = "other"
+    elif change == "pending":
+        record["resolve_applied_sig"] = "other"
+    elif change == "missing":
+        record["last_manifest"] = None
+    elif change == "signature":
+        live["sig"] = "other"
+    calls = []
+    monkeypatch.setattr(base, "available", lambda: True)
+    monkeypatch.setattr(missing_vectors.indices, "count", lambda w: 5)
+    monkeypatch.setattr(missing_vectors, "fill_missing_vectors",
+                        lambda world, **kw: calls.append(world) or {"available": True, "filled": 1, "missing": 0})
+    _capture_finish(monkeypatch)
+    with embedding_choice.selected("fill"):
+        result = _sync("w", run_id=999)
+    if change == "added":
+        assert calls == ["w"]
+        assert result["status"] == "unchanged"
+        assert _stub["calls"]["needs_reindex"] == [record["last_sig"]]
+        assert source_scan.diff_dir(root, record["last_manifest"])["added"] == ["copy.xlsx"]
+    else:
+        assert not calls
+        assert result["status"] == "failed"
+    assert not _stub["calls"]["run"] and not _stub["calls"]["index_world"]
+
+
+def test_fill_final_check_allows_new_files_but_not_source_change(_stub, published, monkeypatch):
+    from sherpa.ingest import source_guard
+    from sherpa.store import replace_rows
+
+    record, _ = published
+    row = offline_row("w", source_state="fixed", source_sig=record["last_sig"], settings={"_fill_only": True})
+    monkeypatch.setattr(replace_rows, "read_row", lambda rid: row)
+    monkeypatch.setattr(store.settings, "_read_system_settings_fresh", lambda: {})
+    root = _stub["wd"]
+    (root / "new.txt").write_text("追加資料", encoding="utf-8")
+    source_guard.verify(row, None)
+    (root / "a.xlsx").unlink()
+    with pytest.raises(replace_rows.SourceChanged):
+        source_guard.verify(row, None)

@@ -2,7 +2,7 @@
 
 Web アプリは `background.submit` で操作名と引数を `ingest_runs` に積むだけで、ワーカーが `run_job` で同じ関数を呼ぶ。
 操作ごとの `payload` のキー: register＝`path`/`label`/`world_id`/`root`、rebind＝`path`/`label`、reconvert＝`rel`/`uid`、
-delete＝`uid`、refresh＝embedding（省略可）、rerun／rag_regenerate_rules＝なし。
+delete＝`uid`、refresh＝embedding・`resume`（`rows`/`dim`/`token`。条件を変えた再開）・`uid`（どれも省略可）、rerun／rag_regenerate_rules＝なし。
 設計: docs/design/operations.md「取り込みワーカーと版の照合」
 """
 from __future__ import annotations
@@ -29,11 +29,15 @@ def _register(world: str, payload: dict, run_id: int) -> None:
             raise
         _log.warning("新規登録を始めずに中止しました: world=%s run_id=%s %s", world, run_id, exc)
         replace_guard.finish_run(world, run_id, status="failed", nothing_swapped=True, extraction_snapshot={
-            "flags": [{"doc": None, "action": "blocked", "reason": "infinity_unavailable"}]})
+            "flags": [{"doc": None, "action": "blocked", "reason": exc.__cause__.reason}]})
         webhooks.notify_run_terminal(world, run_id, "register", "failed")
 
 
 def _refresh(world: str, payload: dict, run_id: int) -> None:
+    if payload.get("resume"):
+        from . import resume_control
+        resume_control.refresh(world, payload, run_id)
+        return
     world_admin_service.refresh(world, run_id=run_id)
 
 
@@ -175,7 +179,9 @@ def run_job(op: str | None, world: str, payload: dict | None, run_id: int) -> No
     if fn is None:
         raise ValueError(f"未対応の取り込み操作です: {op}")
     from ..publication import updates
-    updates.check(world, op)
+    # 条件を変えた再開は `resume_control` の中で確かめる。ここで断ると、容量不足で止まった記録を引き継げない
+    if not (op == "refresh" and (payload or {}).get("resume")):
+        updates.check(world, op)
     from .. import embedding_choice
     with embedding_choice.selected((payload or {}).get("embedding", "normal")):
         fn(world, payload or {}, run_id)

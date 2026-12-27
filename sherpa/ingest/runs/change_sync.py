@@ -7,7 +7,7 @@ import time
 from datetime import datetime, timezone
 
 from ... import embedding_choice, scope_infer, store, text_encoding, worlds
-from .. import background, human_md_refresh, replace_guard, resolve_settings, substage; from ..derived import refresh, ocr_routes, sigs, arms_state
+from .. import background, human_md_refresh, replace_guard, resolve_settings, resume_control, substage; from ..derived import refresh, ocr_routes, sigs, arms_state
 from ...publication import binding
 from ...store import failed_docs
 from ...store.replace_rows import ReplaceRow
@@ -185,9 +185,10 @@ def sync(world, *, reflect=True, force=False, run_id=None, on_run_id=None, op: s
             try:
                 writers = getattr(stage_progress._stage_writers, "items", [])
                 partial = writers[-1].payload() if len(writers) > writer_mark else {}
+                stop = background.stop_record(e)
                 store.finish_ingest_run(run_id, status="failed", extraction_snapshot={
                     **partial, "changed": False, "interrupted": True, "op": op,
-                    **background.stop_record(e)})
+                    **stop, **resume_control.stop_fields(world, stop)})
             except Exception:
                 _log.warning("中断の記録に失敗しました（best-effort）: world=%s run_id=%s", world, run_id, exc_info=True)
         return {"world": world, "changed": False, "status": "failed", "ledger": 0, "interrupted": True}
@@ -245,7 +246,7 @@ def _sync_impl(world, *, reflect=True, force=False, run_id=None, on_run_id=None,
     prev = row.get("last_sig") if row else None
     replace_row = replace_guard.row_for_run(world, run_id)
     if embedding_choice.fill_only():
-        return unchanged_sync.fill_only(sr, sig, manifest, prev, replace_row)
+        return unchanged_sync.fill_only(sr, state, row or {}, replace_row)
     live = binding.current(world) or {}
     if (not force and prev == sig and replace_guard.nothing_pending(replace_row)
             and not live.get("graph_source") and not live.get("graph_pending")
@@ -269,6 +270,9 @@ def _sync_impl(world, *, reflect=True, force=False, run_id=None, on_run_id=None,
             return unchanged_sync._finish_unchanged(sr, sig, manifest, es_summary, refresh_outcome, refresh_failure_reason,
                                                     graph_repair_failure, es_repair_failure)
     # `op` を渡して Webhook payload の `op` を呼び出し元の種別にそろえる
+    # 登録直後の空き不足では登録行だけ残る。直近の失敗理由が別の操作で上書きされても再確認する。
+    if reflect and row and not prev and row.get("last_synced_at", False) is None and row.get("last_manifest") is None:
+        scan_kw["initial_registration"] = True
     res = full_run.run(world, reflect=reflect, run_id=run_id, on_run_id=on_run_id, op=op, **scan_kw)   # 署名の確定/無効化は run 内部（`_run_locked`）が lock 内で行う
     return {"world": world, "changed": True, "status": res["status"],
             "ledger": res["ledger"], "flags": list(res.get("flags", [])),

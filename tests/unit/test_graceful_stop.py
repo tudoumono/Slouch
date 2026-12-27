@@ -292,10 +292,13 @@ def test_worker_beat_writes_and_clears_state_file_for_stop_script(monkeypatch, t
 def test_resume_preserves_embedding_choice_after_register_and_refresh(monkeypatch):
     monkeypatch.setattr(store, "list_worlds_with_interrupted_latest_run", lambda: [
         {"world_id": "w1", "op": "register", "payload": {"path": "/sample", "embedding": "defer"}},
-        {"world_id": "w2", "op": "refresh", "payload": {"embedding": "fill"}}])
+        {"world_id": "w2", "op": "refresh", "payload": {"embedding": "fill"}},   # 費用の二重発生を避けるため手動再開だけ
+        {"world_id": "w3", "op": "refresh", "payload": {"embedding": "defer"}},
+        {"world_id": "w4", "op": "refresh", "payload": {}}])
     jobs = []
     monkeypatch.setattr(background, "submit",
-                        lambda wid, op, fp, payload, **kw: jobs.append((op, fp, payload)) or (1, False))
-    assert resume.resume_interrupted() == ["w1", "w2"]
-    assert jobs == [("refresh", '{"embedding": "defer"}', {"embedding": "defer"}),
-                    ("refresh", '{"embedding": "fill"}', {"embedding": "fill"})]
+                        lambda wid, op, fp, payload, **kw: jobs.append((wid, op, fp, payload)) or (1, False))
+    assert resume.resume_interrupted() == ["w1", "w3", "w4"]
+    assert jobs == [("w1", "refresh", '{"embedding": "defer"}', {"embedding": "defer"}),
+                    ("w3", "refresh", '{"embedding": "defer"}', {"embedding": "defer"}),
+                    ("w4", "refresh", "{}", None)]

@@ -6,9 +6,9 @@ import urllib.error
 import pytest
 from _es_index_meta import _EC, _doc, _index_env, _path_rules_without_db
 
-from sherpa import corpus_docs, embeddings, es_publish, scope_sel
+from sherpa import corpus_docs, embed_request, embeddings, es_publish, scope_sel
 from sherpa.es import base as es_base
-from sherpa.es import build, indices, search
+from sherpa.es import build, embed_fill, embed_keep, indices, search
 from sherpa.es import rag_chunks as es_rag_chunks
 from tests._replace_row import offline_row
 
@@ -44,23 +44,36 @@ def test_index_world_fails_before_delete_when_cloud_selected_but_unavailable(mon
     assert delete_calls == []
 
 
-def test_index_world_does_not_abort_when_real_embed_call_fails_with_cloud_selected(monkeypatch, tmp_path):
-    """設定の段階で解決できたクラウドの埋め込みが実際に失敗しても、資料フォルダ全体は打ち切らない（全部ベクトル無しで入れる）。"""
+def test_index_world_stops_before_publishing_when_real_embed_call_fails(monkeypatch, tmp_path):
+    """設定の段階で解決できた埋め込みが、入力のせいと確かめられない理由で失敗したら、欠けた索引を送らずに止める。"""
     bulk = _index_env(monkeypatch, [_doc("a.md", branch="office")], read=lambda w, d: "本文", ec=_EC, tmp_path=tmp_path)
     monkeypatch.setattr(embeddings, "embed", lambda texts, ec, **kw: None)
     r = build.index_world("w", row=offline_row("w"))
-    assert r.get("error") is None and r["vectors_missing"] == 1 and r["embed_degraded"] is True
-    assert [b["vector_status"] for b in bulk.bodies] == ["missing"]
+    assert r["error"] == "embedding_incomplete" and r["embed_failed"] == 1
+    assert bulk.bodies == []
 
 
-def test_index_world_still_graceful_when_embed_fails_and_cloud_never_selected(monkeypatch, tmp_path):
-    bulk = _index_env(monkeypatch, [_doc("a.md", branch="office")], read=lambda w, d: "本文", ec=_EC, tmp_path=tmp_path)
+@pytest.mark.parametrize("names, stops", [(["a.md", "b.md"], False), (["a.md"], True)],
+                         ids=["one_of_two_refused", "all_refused"])
+def test_index_world_still_graceful_when_only_the_input_is_rejected(monkeypatch, tmp_path, names, stops):
+    """その入力だけが拒まれると確かめた分（`ISOLATED`）は、ベクトル無しで入れて続ける。全件が拒まれたら、設定の不備を疑って公開しない。"""
+    for name in ("_isolated_at", "_embed_failed_at"):   # プロセスの間残るので、次の試験へ持ち越さない
+        monkeypatch.setattr(embed_fill, name, {})
+    bulk = _index_env(monkeypatch, [_doc(n, branch="office") for n in names], read=lambda w, d: f"本文{d['name']}",
+                      ec=_EC, tmp_path=tmp_path)
     delete_calls = []
     monkeypatch.setattr(es_publish, "delete_world", lambda w: delete_calls.append(w) or True)
-    monkeypatch.setattr(embeddings, "embed", lambda texts, ec, **kw: None)
-    assert build.index_world("w", row=offline_row("w")).get("error") is None
+    monkeypatch.setattr(embeddings, "embed", lambda texts, ec, **kw: [
+        embed_request.ISOLATED if t not in embed_keep.REF_TEXTS and "a.md" in t else [0.1, 0.2, 0.3] for t in texts])
+    r = build.index_world("w", row=offline_row("w"))
     assert delete_calls == []                                    # 古い索引は消さず、新しい物理索引へ入れて付け替える
-    assert len(bulk.bodies) == 1
+    if stops:
+        assert r["error"] == "embedding_incomplete" and r["embed_failed"] == 1 and bulk.bodies == []
+        return
+    assert r.get("error") is None and r["vectors_missing"] == 1 and r["embed_partial_failure"] is True
+    assert r["vectors"] is True and "embed_degraded" not in r
+    assert [b.get("vector_status") == "missing" for b in bulk.bodies] == [True, False]
+    assert ["embedding" in b for b in bulk.bodies] == [False, True]
 
 
 def test_search_knn_only_distinguishes_cloud_unavailable_from_not_configured(monkeypatch):
@@ -263,10 +276,13 @@ def test_chunk_ids_for_parent(monkeypatch):
 
     def fake_req(method, path, body=None, **kw):
         captured.update(method=method, path=path, body=body)
-        return {"hits": {"hits": [{"_source": {"chunk_id": "c1"}}, {"_source": {"chunk_id": "c2"}}]}}
+        return {"hits": {"hits": [{"fields": {"chunk_id": ["c1"]}}, {"fields": {"chunk_id": ["c2"]}}]}}
 
     monkeypatch.setattr(es_base, "_req", fake_req)
     assert search.chunk_ids_for_parent("w", "a.docx", ["p1"]) == ["c1", "c2"]
+    # 1 資料で最大 5,000 件を引くので、本文の入れ物を開かせない
+    assert {k: captured["body"][k] for k in ("_source", "stored_fields", "docvalue_fields")} == {
+        "_source": False, "stored_fields": "_none_", "docvalue_fields": ["chunk_id"]}
     assert captured["method"] == "POST" and captured["path"].endswith("/_search")
     q = captured["body"]["query"]["bool"]["filter"]
     assert {"term": {"doc_id": "a.docx"}} in q and {"terms": {"parent_id": ["p1"]}} in q
@@ -286,6 +302,16 @@ def test_chunk_ids_for_parent_distinguishes_unavailable_from_empty(monkeypatch):
         raise RuntimeError("es down")
 
     monkeypatch.setattr(es_base, "_req", boom)
+    assert search.chunk_ids_for_parent("w", "a.docx", ["p1"]) is None
+
+
+@pytest.mark.parametrize("bad", [{}, {"fields": {}}, {"fields": {"chunk_id": []}}, {"fields": {"chunk_id": ["c2", "c3"]}},
+                                 {"fields": {"chunk_id": [""]}}, {"fields": {"chunk_id": "a"}},
+                                 {"fields": {"chunk_id": {"k": None}}}])
+def test_chunk_ids_for_parent_does_not_return_a_partial_list(monkeypatch, bad):
+    monkeypatch.setattr(indices, "_alias_targets", lambda w: ["physical"])
+    monkeypatch.setattr(es_base, "available", lambda: True)
+    monkeypatch.setattr(es_base, "_req", lambda *a, **k: {"hits": {"hits": [{"fields": {"chunk_id": ["c1"]}}, bad]}})
     assert search.chunk_ids_for_parent("w", "a.docx", ["p1"]) is None
 
 

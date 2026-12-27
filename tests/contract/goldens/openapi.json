@@ -2144,6 +2144,27 @@
       },
       "DiskEstimateReq": {
         "properties": {
+          "defer_embedding": {
+            "default": false,
+            "title": "Defer Embedding",
+            "type": "boolean"
+          },
+          "fill_only": {
+            "default": false,
+            "title": "Fill Only",
+            "type": "boolean"
+          },
+          "label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Label"
+          },
           "path": {
             "anyOf": [
               {
@@ -5067,6 +5088,30 @@
         "title": "ModelTarget",
         "type": "object"
       },
+      "OcrFollowupRetryResponse": {
+        "description": "OCR の追加埋め込みの再開（POST /worlds/{wid}/ocr-followup/retry）。`resumed` は再開した件数。",
+        "properties": {
+          "ok": {
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "resumed": {
+            "title": "Resumed",
+            "type": "integer"
+          },
+          "world_id": {
+            "title": "World Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "world_id",
+          "resumed"
+        ],
+        "title": "OcrFollowupRetryResponse",
+        "type": "object"
+      },
       "OcrRemaining": {
         "description": "資料フォルダの OCR の残り（`GET /worlds/{wid}/status` の `ocr_remaining`）。数字と状態だけで、文言は画面が組む。\n`counted`＝false は数えられなかった（ほかの欄は既定値）。`shown`＝false は段を出さない（OCR が切で、一度も使っていない資料フォルダ）。\n`scan_pages`/`embedded_images`＝種類ごとのまだ読む残り。`done`＝読み終えた件数。`failed`＝読めなかった件数（失敗・試す回数を使い切った）。\n`counting`＝展開の回が数えている途中。`workers`＝動いている OCR のワーカーの本数。\n`seconds_per_item`＝この機械の最近の実績の 1 枚の平均秒（実績が `min_samples` 枚に届かなければ None）。\n`eta_seconds`＝残りの件数 × 1 枚の平均秒 ÷ ワーカーの本数（OCR が切・ワーカーが 0 本・平均が無いときは None）。",
         "properties": {
@@ -5825,6 +5870,228 @@
           }
         },
         "title": "ResolveSettingsReq",
+        "type": "object"
+      },
+      "ResumeOption": {
+        "description": "再開の条件 1 つの見積もり。バイト数は現在からの追加量、`margin_bytes` は安全余裕を引いた残り。分からない数値は None（0 ではない）。",
+        "properties": {
+          "allowed": {
+            "title": "Allowed",
+            "type": "boolean"
+          },
+          "dim": {
+            "title": "Dim",
+            "type": "integer"
+          },
+          "final_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Final Bytes"
+          },
+          "free_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Free Bytes"
+          },
+          "inputs": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Inputs"
+          },
+          "margin_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Margin Bytes"
+          },
+          "peak_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Peak Bytes"
+          },
+          "recompute": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recompute"
+          },
+          "reused": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reused"
+          },
+          "rows": {
+            "title": "Rows",
+            "type": "integer"
+          },
+          "warnings": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Warnings",
+            "type": "array"
+          }
+        },
+        "required": [
+          "rows",
+          "dim",
+          "allowed"
+        ],
+        "title": "ResumeOption",
+        "type": "object"
+      },
+      "ResumePlanReq": {
+        "properties": {
+          "confirm_cost": {
+            "const": true,
+            "title": "Confirm Cost",
+            "type": "boolean"
+          },
+          "dim": {
+            "maximum": 4096.0,
+            "minimum": 64.0,
+            "title": "Dim",
+            "type": "integer"
+          },
+          "rows": {
+            "maximum": 50.0,
+            "minimum": 1.0,
+            "title": "Rows",
+            "type": "integer"
+          },
+          "token": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Token",
+            "type": "string"
+          }
+        },
+        "required": [
+          "rows",
+          "dim",
+          "token",
+          "confirm_cost"
+        ],
+        "title": "ResumePlanReq",
+        "type": "object"
+      },
+      "ResumePlanResponse": {
+        "description": "容量不足で止まった初回の取り込みを、条件を変えて再開するための確認（GET /worlds/{wid}/resume-plan）。\n`eligible=False` のときは `reason` に理由を入れ、`token` は空、`options` は空にする。\n`stage`/`processed`/`remaining` は止まった段とその段の件数（分からなければ None）。`rows`/`dim` は今の設定で、対象外で次元が分からないときだけ `dim` が None。",
+        "properties": {
+          "dim": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dim"
+          },
+          "eligible": {
+            "title": "Eligible",
+            "type": "boolean"
+          },
+          "options": {
+            "items": {
+              "$ref": "#/components/schemas/ResumeOption"
+            },
+            "title": "Options",
+            "type": "array"
+          },
+          "processed": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Processed"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "remaining": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Remaining"
+          },
+          "rows": {
+            "title": "Rows",
+            "type": "integer"
+          },
+          "stage": {
+            "title": "Stage",
+            "type": "string"
+          },
+          "token": {
+            "title": "Token",
+            "type": "string"
+          }
+        },
+        "required": [
+          "eligible",
+          "reason",
+          "stage",
+          "processed",
+          "remaining",
+          "rows",
+          "dim",
+          "token",
+          "options"
+        ],
+        "title": "ResumePlanResponse",
         "type": "object"
       },
       "RotateReq": {
@@ -6803,6 +7070,17 @@
             ],
             "title": "Embed Request Timeout S"
           },
+          "embed_table_max_rows": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Embed Table Max Rows"
+          },
           "impact_token": {
             "anyOf": [
               {
@@ -6813,6 +7091,17 @@
               }
             ],
             "title": "Impact Token"
+          },
+          "infinity_embed_dim": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Infinity Embed Dim"
           },
           "legacy_backend": {
             "anyOf": [
@@ -6931,6 +7220,17 @@
               }
             ],
             "title": "Ollama Allowlist"
+          },
+          "ollama_embed_dim": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ollama Embed Dim"
           },
           "ollama_embed_url": {
             "anyOf": [
@@ -10535,7 +10835,7 @@
         "type": "object"
       },
       "WorldStatusResponse": {
-        "description": "資料フォルダの状況（GET /worlds/{wid}/status）。取り込み状況の全キーをフラットに展開する。`last_synced_at` は文字列。",
+        "description": "資料フォルダの状況（GET /worlds/{wid}/status）。取り込み状況の全キーをフラットに展開する。`last_synced_at` は文字列。\n`ingest_recovery`＝Infinity の復旧待ち、`ocr_followup`＝OCR の追加埋め込み。どちらも `available=False` は取得の失敗（0 件ではない）。",
         "properties": {
           "actions": {
             "additionalProperties": {
@@ -10664,6 +10964,18 @@
             "title": "Ingest Notices",
             "type": "array"
           },
+          "ingest_recovery": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ingest Recovery"
+          },
           "label": {
             "anyOf": [
               {
@@ -10771,6 +11083,18 @@
               }
             ],
             "title": "Last Synced At"
+          },
+          "ocr_followup": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ocr Followup"
           },
           "ocr_remaining": {
             "$ref": "#/components/schemas/OcrRemaining"
@@ -18619,6 +18943,49 @@
         ]
       }
     },
+    "/worlds/{wid}/ocr-followup/retry": {
+      "post": {
+        "description": "止まった OCR の追加埋め込みを、指定した資料フォルダの分だけ再開する（管理者のみ）。`resumed` は再開した件数。",
+        "operationId": "world_ocr_followup_retry_worlds__wid__ocr_followup_retry_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "wid",
+            "required": true,
+            "schema": {
+              "title": "Wid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OcrFollowupRetryResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "World Ocr Followup Retry",
+        "tags": [
+          "資料フォルダ(World)管理"
+        ]
+      }
+    },
     "/worlds/{wid}/rag_regenerate_rules": {
       "post": {
         "description": "rag.md の LLM 成形を一掃し規則版へ作り直すことを即受付する（管理者の明示操作・背景実行）。監査要件等で LLM 出力を今すぐ一掃したいときに使う。\nLLM 成形の既定トグル（`rag_llm_render`）自体は変えない（トグルが ON のままなら次回の後追いパスが再び LLM 成形を試みうる。恒久的に止めるにはトグルも OFF にする）。",
@@ -18968,6 +19335,136 @@
           }
         },
         "summary": "World Resolve Settings Put",
+        "tags": [
+          "資料フォルダ(World)管理"
+        ]
+      }
+    },
+    "/worlds/{wid}/resume-plan": {
+      "get": {
+        "description": "再開できるかと、条件ごとの容量の見積もりを返す（管理者のみ・読み取り専用・モデルへは送らない）。`rows`／`dim` を渡すと、その条件も並べる。",
+        "operationId": "world_resume_plan_worlds__wid__resume_plan_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "wid",
+            "required": true,
+            "schema": {
+              "title": "Wid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "rows",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 50,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Rows"
+            }
+          },
+          {
+            "in": "query",
+            "name": "dim",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 4096,
+                  "minimum": 64,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Dim"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResumePlanResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "World Resume Plan",
+        "tags": [
+          "資料フォルダ(World)管理"
+        ]
+      },
+      "post": {
+        "description": "確認した条件での再開を即受付する（管理者のみ・背景実行）。設定は、取り込みワーカーが状態を確かめ直してから替える。\n`GET` の後に状態・原本・設定が変わっていれば 409。多重クリックは既存 run へ合流する。",
+        "operationId": "world_resume_start_worlds__wid__resume_plan_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "wid",
+            "required": true,
+            "schema": {
+              "title": "Wid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResumePlanReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorldIngestAcceptedResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "World Resume Start",
         "tags": [
           "資料フォルダ(World)管理"
         ]

@@ -241,7 +241,7 @@ def test_mapping_keeps_group_fields_out_of_search():
     props = indices._mapping(1536, "kuromoji")["mappings"]["properties"]
     assert props["vector_text"] == {"type": "text", "index": False}
     assert props["row_group"] == {"type": "object", "enabled": False}
-    assert props["row_group_head_chunk_id"] == {"type": "keyword"}
+    assert props["row_group_head_chunk_id"] == {"type": "keyword", "index": False, "doc_values": False}
     assert props["row_group_identifier_values"] == {"type": "keyword"}
     assert props["row_group_identifier_rows"] == {"type": "object", "enabled": False}
     assert props["record_identity_values"] == {"type": "keyword"}

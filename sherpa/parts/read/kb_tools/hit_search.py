@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .... import citations, grep_ocr, grep_tool, mcp_context, path_rules; from ....es import search
 from ....ingest import text_kind
-from . import base, hit_state, parent_return, rerank_hits
+from . import base, derived_view, hit_state, parent_return, rerank_hits
 
 # `ripgrep_search` の tool result に載せる「打切りで探せていない文書」の件数上限（ツール結果のバイト予算を圧迫しないため）
 _TRUNCATED_DOCS_MAX = 20
@@ -40,6 +40,7 @@ class _Fetched:
     rerank: dict | None = None  # es_search のみ・再ランキングを求めた検索の実行結果（求めなければ None）
     body_hits: int = 0  # ripgrep_search のみ・本文の当たりの数（OCR の当たりは本文とは別の枠）
     ocr_pending: int | None = None  # ripgrep_search のみ・範囲の中で OCR が済んでいない画像を持つ文書の数
+    human: bool = False  # ripgrep_search のみ・人向け MD を探した（行番号は人向け MD のもの）
 
 
 @dataclass
@@ -179,7 +180,10 @@ def _es_fetch(args: dict, world: str, sp, layer, deadline: float | None, max_hit
 
 def _grep_fetch(args: dict, world: str, sp, layer, deadline: float | None, max_hits: int | None, q: str,
                 truncated_docs: list, grep_stats: dict, partial_on_deadline: bool) -> _Fetched | dict:
-    """ripgrep_search の 1 ページを探す。天井に達していて探せないなら、そのまま返す結果の dict を返す。"""
+    """ripgrep_search の 1 ページを探す。引数が誤りか、天井に達していて探せないなら、そのまま返す結果の dict を返す。"""
+    human, view_error = derived_view.parse(args)
+    if view_error:
+        return {"hits": [], "error": view_error}
     try:
         offset = int(args.get("offset") or 0)
     except (TypeError, ValueError):
@@ -198,6 +202,7 @@ def _grep_fetch(args: dict, world: str, sp, layer, deadline: float | None, max_h
     hits = grep_tool.grep_search(q, world, max_hits=used_max_hits, scope_paths=sp,
                                  deadline=deadline, layer=layer, truncated_docs=truncated_docs,
                                  offset=offset, stats=grep_stats, ocr=True,
+                                 **({"derived_view": derived_view.HUMAN} if human else {}),
                                  **({"partial_on_deadline": True} if partial_on_deadline else {}))
     hit_ranks = list(range(offset + 1, offset + len(hits) + 1))  # 続きのページは元の検索の順位で数える
     pending = None
@@ -205,7 +210,7 @@ def _grep_fetch(args: dict, world: str, sp, layer, deadline: float | None, max_h
     if layer != "code" and (deadline is None or deadline - time.monotonic() > grep_ocr.pending_budget()) and sources.available(world):
         pending = grep_ocr.pending_count(world, path_rules.rules_for(world).extend_scope(sp), path_rules.rules_for(world))
     return _Fetched(hits=hits, hit_ranks=hit_ranks, used_max_hits=used_max_hits, offset=offset,
-                    body_hits=sum(1 for h in hits if h.get("source") != "ocr"), ocr_pending=pending)
+                    body_hits=sum(1 for h in hits if h.get("source") != "ocr"), ocr_pending=pending, human=human)
 
 
 def _rag_item(h: dict, text_for_llm: str, hint) -> dict:
@@ -248,6 +253,8 @@ def _legacy_hit_view(name: str, h: dict, text_for_llm: str, redacted_text: str) 
     if h.get("source") == "ocr":  # 画像の中の文字（OCR の平文）の当たり
         hit_view["source"] = "ocr"
         hit_view["ocr"] = h.get("ocr") or {}
+    elif h.get("source") == derived_view.HUMAN:
+        hit_view["source"] = derived_view.HUMAN  # line・char は人向け MD の位置（前後は derived_view=human で読む）
     if name == "es_search":
         hit_view["fragment"] = True  # ES のヒット本文は文書の断片
     return hit_view
@@ -351,6 +358,8 @@ def _view_marks(name: str, out: list, any_clipped: bool, layer, fetched: _Fetche
                 grep_stats: dict, tr_max_bytes: int) -> dict:
     """並べたヒットに、打ち切り・方式・縮退・除外・切り詰めの印を付けた結果を組む。ripgrep_search は先頭に当たった資料の一覧を置く。"""
     view = {**_matched_docs(fetched.hits, tr_max_bytes), "hits": out} if name == "ripgrep_search" else {"hits": out}
+    if fetched.human:  # 0 件でも、探したのが人向け MD だけだと分かるようにする
+        view = {"derived_view": derived_view.HUMAN, **view}
     # ヒット上限（used_max_hits）に達した検索は母集団の一部しか返していないため打ち切りの印を返す。`next_offset` は ripgrep_search だけが持ち、`MAX_HITS_ABS_MAX` 未満のときだけ付ける（ちょうど天井に達するページは「ここで終わり」の合図として省く）
     body_hits = fetched.body_hits if name == "ripgrep_search" else len(fetched.hits)
     if fetched.cap_reached or body_hits >= fetched.used_max_hits:

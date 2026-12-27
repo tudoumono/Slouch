@@ -405,7 +405,8 @@ def test_importance_is_not_shown_even_if_the_response_carries_it(page, web_base_
     expect(page.locator("#rows tr", has_text="税計算仕様書.md")).to_be_visible()
     expect(page.locator(".impbadge")).to_have_count(0)
     expect(page.locator("#impdiag")).to_have_count(0)
-    expect(page.locator("thead")).not_to_contain_text("重要度")
+    expect(page.locator("table", has=page.locator("#rows")).locator("thead")).to_be_visible()
+    expect(page.locator("thead", has_text="重要度")).to_have_count(0)
 
 
 def test_detail_overlay_shows_why_graph_is_not_built(page, web_base_url):

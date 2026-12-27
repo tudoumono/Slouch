@@ -6,7 +6,7 @@ import logging
 import time
 from pathlib import Path
 
-from ... import corpus_docs, scope_infer, store, text_encoding, worlds; from ...es import base, checkpoints, embed_early, partial
+from ... import corpus_docs, es_publish, scope_infer, store, text_encoding, worlds; from ...es import base, checkpoints, embed_early, partial
 from .. import archive_extract, background, graph, graph_doc_mentions, ledger_step, ocr_text_sync, replace_guard, resolve_settings, resource_meter, scan_pdf_ocr_status, substage, world_neo4j; from ..derived import publish, ocr_routes
 from ...store.replace_rows import ReplaceRow
 from .. import es_reflect
@@ -20,7 +20,8 @@ _log = logging.getLogger("sherpa.ingest.convert")
 
 
 def run(world, *, reflect=True, created_by="admin",
-        run_id=None, on_run_id=None, op: str = "sync", scan: _Scan | None = None) -> dict:
+        run_id=None, on_run_id=None, op: str = "sync", scan: _Scan | None = None,
+        initial_registration: bool = False) -> dict:
     """資料フォルダ1つ分の取り込み（台帳＋グラフ反映）を実行し、`ingest_runs` に記録して要約を返す。
 
     資料フォルダ単位の advisory lock で直列化する。`reflect=False` は Neo4j 反映を省く（DB 無し検証/テスト用）。
@@ -32,11 +33,13 @@ def run(world, *, reflect=True, created_by="admin",
     with store.world_lock(world):
         if run_id is not None:
             return _run_locked(world, reflect=reflect, created_by=created_by,
-                               run_id=run_id, on_run_id=on_run_id, op=op, scan=scan)
+                               run_id=run_id, on_run_id=on_run_id, op=op, scan=scan,
+                               initial_registration=initial_registration)
         run_id = store.start_ingest_run(world, created_by=created_by)["id"]
         with replace_guard.own_row(world, run_id=run_id):   # 回を拾わない呼び出しも、この回の lock と行を持つ
             return _run_locked(world, reflect=reflect, created_by=created_by,
-                               run_id=run_id, on_run_id=on_run_id, op=op, scan=scan)
+                               run_id=run_id, on_run_id=on_run_id, op=op, scan=scan,
+                               initial_registration=initial_registration)
 
 
 def _run_locked(world, **kwargs) -> dict:
@@ -71,7 +74,7 @@ def _run_locked_body(world, **kwargs) -> dict:
 
 def _run_locked_body_impl(world, *, replace_row: ReplaceRow, reflect, created_by, run_id=None, on_run_id=None,
                           op: str = "sync",
-                          finalize: bool = True,
+                          finalize: bool = True, initial_registration: bool = False,
                           scan: _Scan | None = None) -> dict:
     # 設計: docs/design/rag.md「全体の流れ」・docs/design/data.md「全体の取り込みの段の順と公開の窓」。`store.world_lock` 保持下で呼ぶ（`rebind` は直接呼ぶ＝`run` 経由だと再入で自己デッドロック）。
     # last_sig はこの run の中で完結させる: 公開の窓の始めで `''` へ無効化し、正しい署名の確定は成功パスの `_record` だけ。呼び出し元は lock 外で `set_world_sig` を後置き確定しない。
@@ -83,7 +86,37 @@ def _run_locked_body_impl(world, *, replace_row: ReplaceRow, reflect, created_by
     res = _stage_scan(rs, scan)
     if res is not None:
         return res
-    _stage_archives(rs)
+    rs.index_manifest = rs.manifest if initial_registration else None
+    check_space = initial_registration and reflect and bool(rs.manifest)
+    try:
+        if check_space:
+            from .. import initial_space
+            root = getattr(getattr(rs, "walk", None), "root", None)
+            measured = initial_space.check_registration(world, rs.manifest, root)
+        _stage_archives(rs)
+        if (getattr(rs, "archive_errors", None) == [None]
+                and worlds.archive_manifest_path(world).with_suffix(".pending").exists()):
+            return rs.record("failed", extra_flags=[{"doc": None, "action": "blocked",
+                                                     "reason": "archive_extract_failed"}])
+        if check_space and worlds.archives_dir(world).is_dir():
+            expanded = {}
+            if initial_space.check_expanded_registration(
+                    world, rs.manifest, worlds.archives_dir(world), measured, index_manifest=expanded):
+                rs.index_manifest = expanded or rs.manifest
+        if check_space:
+            del measured
+    except background.LowDiskStop as exc:
+        return rs.record("failed", interrupted=True, stop=background.stop_record(exc))
+    except OSError as exc:
+        from ..derived import base
+        if base.disk_full(exc):
+            stop = background.LowDiskStop(None, background.DISK_SPACE_EXHAUSTED)
+            return rs.record("failed", interrupted=True, stop=background.stop_record(stop))
+        if not check_space:
+            raise
+        _log.exception("初回の容量確認・書庫展開に失敗しました: errno=%s", exc.errno)
+        return rs.record("failed", extra_flags=[{"doc": None, "action": "blocked",
+                                                 "reason": f"initial_space_io:{exc.errno}"}])
     try:
         res = _build_unpublished(rs)
         if res is not None:
@@ -167,14 +200,15 @@ def _stage_derived(rs) -> dict | None:
     world = rs.world
     rs.progress("office_md", done=0, total=None)
     rs.route_drift = ocr_routes.ocr_route_refresh_needed(worlds.derived_md_dir(world))
-    rs.early_embed = embed_early.EarlyEmbed(world) if rs.reflect else None
+    manifest = getattr(rs, "index_manifest", None)
+    rs.early_embed = embed_early.EarlyEmbed(world, manifest or rs.manifest, initial=manifest is not None) if rs.reflect else None
     try:
         drep = _build_derived(world, row=rs.replace_row, world_sig=rs.sig, progress=rs.office_progress,
                               **({"walk": rs.walk} if rs.walk is not None else {}),
                               **({"on_file": rs.early_embed.add} if rs.early_embed is not None else {}))
-    except background.StopRequested:                        # 停止要求＝1 件ごとの区切りで止まった。何も公開していない
-        _log.info("停止要求により MD 化の区切りで取り込みを中断しました: world=%s", world)
-        return rs.record("failed", interrupted=True)
+    except background.StopRequested as e:
+        _log.info("MD 化の区切りで取り込みを中断しました: world=%s", world)
+        return rs.record("failed", interrupted=True, stop=background.stop_record(e))
     drep["archive_sync_errors"] = rs.archive_errors
     rs.drep = drep
     rs.stage_state["drep"] = drep
@@ -242,6 +276,7 @@ def _stage_graph_write(rs) -> Exception | None:
                 plugin_failures=graph.plugin_failures_from_flags(rs.flags),
                 unparsed_sources=graph.unparsed_sources_from_flags(rs.flags),
                 **({"build_report": rs.build_report} if rs.build_report else {}))
+            rs.graph_space_unverified = getattr(rs.graph_draft, "space_unverified", False) is True
             save = graph_doc_mentions.saver(world, rs.mention_tops)
             if save is not None:
                 save(rs.graph_draft)
@@ -266,9 +301,10 @@ def _stage_es_build(rs) -> dict | None:
         if rs.esr is None and early is not None:
             rs.esr = early.finish()   # 先の送信に失敗していれば、送り直さず索引を作らない
         if rs.esr is None:
-            rs.esr, rs.es_held = partial.build_world(
-                world, content_sig=sig, progress=rs.es_progress, row=replace_row,
-                **({"early": early.run} if early is not None and early.run is not None else {}))
+            with es_publish.watch_rebuild(early.estimate if early is not None else es_publish.RebuildEstimate(world, rs.manifest)):
+                rs.esr, rs.es_held = partial.build_world(
+                    world, content_sig=sig, progress=rs.es_progress, row=replace_row,
+                    **({"early": early.run} if early is not None and early.run is not None else {}))
     except checkpoints.GraphWriteFailed:
         return None  # 合流後にグラフの失敗として記録する
     except background.StopRequested as e:                   # 停止要求・空きの不足＝ES の区切りで止まった。何も公開していない（次回は作り直す）
@@ -459,6 +495,8 @@ def _stage_finalize(rs) -> dict:
     status = "auto_published_with_flags" if (rs.flags or extra) else "auto_published"
     es_summary = es_step._es_summary(esr)                           # counts の元データ（`esr` に無ければ None のまま）
     neo4j_summary = {"nodes": rs.n, "edges": rs.m, "duration_sec": round(rs.neo4j_duration_sec, 3)}
+    if getattr(rs, "graph_space_unverified", False):
+        neo4j_summary["space_unverified"] = True
     # scan_report は run 完了＋world 確定の同一トランザクションに含めるため、`_record` を呼ぶ前に計算する。計算の失敗は best-effort（版の印だけの集計を渡す）
     confirm_doc_count = None
     scan_rep = None

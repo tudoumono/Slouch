@@ -7,36 +7,31 @@ from pathlib import Path
 import pytest
 from _es_index_meta import _EC, _F32_013, _Bulk, _doc, _index_env, _path_rules_without_db
 
-from sherpa import embeddings, es_publish
+from sherpa import embed_request, embeddings
 from sherpa import worlds as sherpa_worlds
 from sherpa.es import build, embed_cache, embed_fill, embed_keep, indices
 from sherpa.es import freshness as es_freshness
 from tests._replace_row import offline_row
 
 
-@pytest.mark.parametrize("branch,text,expect_embed_calls", [
-    ("source", "コード本文", False),    # 純コード world は embed 対象 0 件でも素性を書く
-    ("office", "資料本文", True),       # 埋め込みが全部失敗しても素性を書く（ベクトル無しで入れ、後で足す）
-], ids=["pure_code_world", "all_embeds_fail"])
-def test_embed_features_recorded_even_when_embedding_fails(monkeypatch, branch, text, expect_embed_calls):
-    docs = [_doc("a.cbl" if branch == "source" else "設計.md", branch=branch)]
-    bulk = _index_env(monkeypatch, docs, read=lambda w, d: text)
+@pytest.mark.parametrize("branch,names,expect_embed_calls", [
+    ("source", ["a.cbl"], False),               # 純コード world は embed 対象 0 件でも素性を書く
+    ("office", ["拒否.md", "設計.md"], True),    # 個別に拒まれた分があっても素性を書く（ベクトル無しで入れ、後で足す）
+], ids=["pure_code_world", "one_input_refused"])
+def test_embed_features_recorded_even_when_embedding_fails(monkeypatch, tmp_path, branch, names, expect_embed_calls):
+    monkeypatch.setattr(embed_fill, "_isolated_at", {})   # プロセスの間残るので、拒まれた文を次の試験へ持ち越さない
+    docs = [_doc(n, branch=branch) for n in names]
+    bulk = _index_env(monkeypatch, docs, read=lambda w, d: f"本文{d['name']}", ec=_EC, tmp_path=tmp_path)
     monkeypatch.setattr(es_freshness, "_arms_config_sig", lambda: "sig-A")
-    ec = {"provider": "openai", "model": "text-embedding-3-small", "dim": 1536}
-    monkeypatch.setattr(embeddings, "cfg", lambda settings=None, **kw: ec)
+    monkeypatch.setattr(embeddings, "cfg", lambda settings=None, **kw: _EC)
     monkeypatch.setattr(embeddings, "cloud_selected_but_unavailable", lambda *a, **k: False)
-    monkeypatch.setattr(sherpa_worlds, "semantic_dir", lambda w: Path(es_publish.__file__).parent / "_unused")
     calls = []
 
-    def fake_fill(world, texts, ec_, guard=None, **kw):
+    def fake_embed(texts, ec, **kw):
         calls.append(texts)
-        return [None] * len(texts), 0, 0
+        return [embed_request.ISOLATED if "拒否.md" in t else [0.1, 0.2, 0.3] for t in texts]
 
-    monkeypatch.setattr(embed_fill, "_embed_fill", fake_fill)
-    monkeypatch.setattr(embed_cache, "_live_keys_reset", lambda w: None)
-    monkeypatch.setattr(embed_cache, "_live_keys_add", lambda w, keys: None)
-    monkeypatch.setattr(embed_cache, "_prune_embed_cache", lambda w, valid_keys=None, **k: None)
-    monkeypatch.setattr(embed_cache, "_embed_cache_lookup_batch", lambda w, keys, dim: {})
+    monkeypatch.setattr(embeddings, "embed", fake_embed)
     store: dict = {}
 
     def fake_ensure_index(w, dim=None, emeta=None):
@@ -50,10 +45,11 @@ def test_embed_features_recorded_even_when_embedding_fails(monkeypatch, branch, 
     r = build.index_world("w", content_sig="c1", row=offline_row("w"))
     assert r.get("error") is None
     assert bool(calls) is expect_embed_calls
-    assert store["embed_provider"] == "openai" and store["dim"] == 1536
+    assert store["embed_provider"] == _EC["provider"] and store["dim"] == _EC["dim"]
     if expect_embed_calls:
-        assert r["vectors_missing"] == 1 and r["embed_degraded"] is True and r["vectors"] is False
-        assert [b["vector_status"] for b in bulk.bodies] == ["missing"]
+        assert r["vectors_missing"] == 1 and "embed_degraded" not in r and r["vectors"] is True
+        assert [b.get("vector_status") == "missing" for b in bulk.bodies] == [True, False]
+        assert "embedding" not in bulk.bodies[0] and bulk.bodies[1]["embedding"] == _F32_013
     monkeypatch.setattr(indices, "_index_meta", lambda w: dict(store))
     monkeypatch.setattr(indices, "count", lambda w: 1)
     monkeypatch.setattr(indices, "_index_kind", lambda w: "alias")
@@ -64,6 +60,7 @@ def test_embed_features_recorded_even_when_embedding_fails(monkeypatch, branch, 
 
 def _embed3_world(monkeypatch, tmp_path, n_docs: int, flush_chunks: int) -> _Bulk:
     monkeypatch.setattr(embed_fill, "_EMBED_FLUSH_CHUNKS", flush_chunks)
+    monkeypatch.setattr(embed_fill, "_isolated_at", {})   # プロセスの間残るので、拒まれた文を次の試験へ持ち越さない
     docs = [_doc(f"d{i}.md", branch="office") for i in range(n_docs)]
     return _index_env(monkeypatch, docs, read=lambda w, d: f"本文{d['name']}", ec=_EC, tmp_path=tmp_path)
 
@@ -115,12 +112,14 @@ def test_embed_fill_bundle_count_adds_inputs_not_calls(monkeypatch):
 
 
 def test_index_world_embed_partial_failure_marks_only_the_failed_group_missing(monkeypatch, tmp_path):
+    """ベクトル無しで公開してよいのは、その入力だけが拒まれると確かめた分（`ISOLATED`）だけ。"""
     bulk = _embed3_world(monkeypatch, tmp_path, n_docs=8, flush_chunks=3)
     call_n = {"n": 0}
 
     def fake_embed(texts, ec, **kw):
         call_n["n"] += 1
-        return None if call_n["n"] == 2 else [[0.1, 0.2, 0.3] for _ in texts]
+        return [embed_request.ISOLATED if call_n["n"] == 2 and t not in embed_keep.REF_TEXTS else [0.1, 0.2, 0.3]
+                for t in texts]
 
     monkeypatch.setattr(embeddings, "embed", fake_embed)
     r = build.index_world("w", row=offline_row("w"))
@@ -133,7 +132,7 @@ def test_index_world_embed_partial_failure_marks_only_the_failed_group_missing(m
 
 
 def test_index_world_resumes_embed_cache_across_failed_and_retried_runs(monkeypatch, tmp_path):
-    _embed3_world(monkeypatch, tmp_path, n_docs=8, flush_chunks=3)
+    bulk = _embed3_world(monkeypatch, tmp_path, n_docs=8, flush_chunks=3)
     seen: list = []
     fail_second = {"on": True}
 
@@ -144,7 +143,8 @@ def test_index_world_resumes_embed_cache_across_failed_and_retried_runs(monkeypa
         return [[0.1, 0.2, 0.3] for _ in texts]
 
     monkeypatch.setattr(embeddings, "embed", fake_embed)
-    assert build.index_world("w", row=offline_row("w"))["vectors_missing"] == 3
+    r = build.index_world("w", row=offline_row("w"))
+    assert r["error"] == "embedding_incomplete" and r["embed_failed"] == 3 and bulk.bodies == []
     fail_second["on"] = False
     seen.clear()
     r = build.index_world("w", row=offline_row("w"))
@@ -153,7 +153,7 @@ def test_index_world_resumes_embed_cache_across_failed_and_retried_runs(monkeypa
 
 
 def test_embed_guard_stops_calling_the_destination_after_consecutive_failures(monkeypatch, tmp_path):
-    """送り先が全く使えないとき、まとまりごとに再送を使い切る時間を払い続けない。残りは問い合わせずベクトル無しで入れる。"""
+    """送り先が全く使えないとき、まとまりごとに再送を使い切る時間を払い続けない。残りは問い合わせず、索引を公開せずに止める。"""
     bulk = _embed3_world(monkeypatch, tmp_path, n_docs=30, flush_chunks=3)
     calls = []
 
@@ -163,9 +163,9 @@ def test_embed_guard_stops_calling_the_destination_after_consecutive_failures(mo
 
     monkeypatch.setattr(embeddings, "embed", fake_embed)
     r = build.index_world("w", row=offline_row("w"))
-    assert r.get("error") is None and r["embed_degraded"] is True and r["vectors_missing"] == 30
+    assert r["error"] == "embedding_incomplete" and r["embed_failed"] == 30
     assert len(calls) == embed_fill._EMBED_GIVE_UP_AFTER
-    assert len(bulk.bodies) == 30
+    assert bulk.bodies == []
 
 
 # ===== 埋め込みキャッシュ（SQLite）の剪定: 接続障害の fail-loud と容量回収 =====

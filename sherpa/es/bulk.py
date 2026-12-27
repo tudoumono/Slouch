@@ -24,7 +24,6 @@ _ES_COMPACT_SETTLE_SEC = 35         # flush の後、ES が写しを捨ててよ
 _ES_COMPACT_TIMEOUT_SEC = 1800      # forcemerge の終わりを待つ上限（過ぎたら待たずに先へ進む）
 _ES_COMPACT_POLL_SEC = 5
 _ES_COMPACT_PROBE_TIMEOUT_SEC = 3   # 写しを捨ててよいかの照会 1 回の待ちの上限
-_INT_TEXT = {n: str(n) for n in range(-128, 128)}   # `embeddings.vector_to_es_bytes` が返す値の JSON 表記
 OVERLOADED = "es_overloaded"        # ES が混んでいる・メモリが足りないと断った（HTTP 429）ときの失敗の名前
 
 
@@ -53,9 +52,20 @@ def overloaded_items(res: dict) -> bool:
                for it in res.get("items") or [] if isinstance(it, dict))
 
 
-def _with_embedding(doc: str, q: list) -> str:
-    """JSON にした断片の末尾へ `embedding` を足す（`json.dumps` で一緒に書いた場合と同じ文字列）。守ること: 断片は空でなく、`embedding` を持たない。"""
-    return doc[:-1] + ', "embedding": [' + ", ".join([_INT_TEXT[x] for x in q]) + "]}"
+def _vector_hex(vector) -> str | None:
+    """ES の byte ベクトルを、書き込みログの小さい16進表記で送る。"""
+    q = embeddings.quantize_vector(vector)
+    return q.tobytes().hex() if q is not None else None
+
+
+def flush_vectors(idx: str, count: int, dim: int) -> None:
+    """ベクトルだけで bulk 1 回分以上書いたら、対象索引の書き込みログを整理する。"""
+    if count * dim * 2 < _ES_BULK_BATCH_MAX_BYTES:
+        return
+    try:
+        base._req("POST", f"/{idx}/_flush")
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        base._log.warning("es_index: 書き込みログの整理を見送りました（%s）", type(exc).__name__)
 
 
 def _bulk_batches(ids: list, bodies: list, vec_by_idx: dict) -> list:
@@ -68,18 +78,14 @@ def _bulk_batches(ids: list, bodies: list, vec_by_idx: dict) -> list:
     n_bytes = 0
     for i, (cid, body) in enumerate(zip(ids, bodies)):
         v = vec_by_idx.get(i)  # テキスト資料（軽量テキスト枠の第 2 段）など埋め込み対象外のチャンクは None
-        q = embeddings.vector_to_es_bytes(v) if v is not None else None
+        q = _vector_hex(v) if v is not None else None
         if v is not None and q is None:
             body = {**body, "vector_status": "missing"}
-        if q is not None and (not body or "embedding" in body):
-            body, q = {**body, "embedding": q}, None
+        elif q is not None:
+            body = {**body, "embedding": q}
         action = json.dumps({"index": {"_id": cid}})
         doc = json.dumps(body, ensure_ascii=False)
         pair_bytes = len(action) + len(doc.encode("utf-8")) + 2  # action は ASCII だけ。+2 = 各行の改行
-        if q is not None:
-            n_chars = len(doc)
-            doc = _with_embedding(doc, q)
-            pair_bytes += len(doc) - n_chars  # 足した分は ASCII だけ
         if lines and (n_docs >= _ES_BULK_BATCH_MAX_DOCS or n_bytes + pair_bytes > _ES_BULK_BATCH_MAX_BYTES):
             out.append("\n".join(lines) + "\n")
             lines, n_docs, n_bytes = [], 0, 0
@@ -113,6 +119,8 @@ class _StreamingBulkSender:
         self.deferred_reused = 0
         self.with_vectors = 0
         self.missing = 0  # ベクトル無し（`vector_status: missing`）で入れたチャンクの数
+        self.isolated: set | frozenset = frozenset()  # 個別に拒まれたと確かめたキー（作り直しが渡す）
+        self.unexplained = 0  # `missing` のうち `isolated` に無いもの（後回しの回は数えない）。1 件でもあれば公開しない
         _senders[world] = self
 
     def _send(self, payload: str, refresh: bool) -> bool:
@@ -204,17 +212,18 @@ def _close_sender(world: str) -> None:
 def _flush_doc_group(sender: _StreamingBulkSender, world: str, ids: list, bodies: list,
                      texts: list, no_embed: list, ec, embed_feature_applies: bool) -> bool:
     """Pass2 の 1 グループ（doc 数件・チャンク `_EMBED_FLUSH_CHUNKS` 件程度に有界）を、必要なら埋め込みキャッシュから embedding を引いて bulk 送信する（`sender.send_group` へ委譲）。
-    キャッシュ参照は `embed_feature_applies` が真の時だけ。キャッシュに無い（Pass1 で取れなかった）埋め込み対象チャンクは、ベクトル無し・`vector_status: "missing"` で入れる（`fill_missing_vectors` が後から足す）。
+    キャッシュ参照は `embed_feature_applies` が真の時だけ。キャッシュに無い（Pass1 で取れなかった）埋め込み対象チャンクは、ベクトル無し・`vector_status: "missing"` で入れる（`fill_missing_vectors` が後から足す）。個別に拒まれたと確かめていない欠けは `sender.unexplained` に数える（呼び出し元が公開を止める）。
     送る前に停止要求とディスクの空きを確かめる（止まったら呼び出し元の `index_world` が作りかけの索引を捨てる）。
     """
     checkpoints._stop_point()
-    checkpoints._space_point(world)
+    checkpoints._write_space_point(world, embedding=embed_feature_applies and not all(no_embed))
     vec_by_idx: dict = {}
     if embed_feature_applies:
         embed_positions = [i for i, skip in enumerate(no_embed) if not skip]
         if embed_positions:
             keys = [embed_cache._chunk_key(ec, texts[i]) for i in embed_positions]
-            if embedding_choice.deferred():
+            deferred = embedding_choice.deferred()
+            if deferred:
                 hit = embed_keep.deferred_hits(world, ec, keys)
                 sender.deferred_reused += len(hit)
             else:
@@ -224,6 +233,8 @@ def _flush_doc_group(sender: _StreamingBulkSender, world: str, ids: list, bodies
                 if v is None:
                     bodies[i] = {**bodies[i], "vector_status": "missing"}
                     sender.missing += 1
+                    if not deferred and k not in sender.isolated:
+                        sender.unexplained += 1
                 else:
                     vec_by_idx[i] = v
     sender.with_vectors += len(vec_by_idx)

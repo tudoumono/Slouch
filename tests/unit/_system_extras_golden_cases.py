@@ -57,6 +57,8 @@ PUT_VALUES = {
     "ollama_embed_url": ["http://192.0.2.6:11434", ["not a url"]],
     "embed_parallel": [4, [0]],
     "embed_dim": [1024, [10]],
+    "ollama_embed_dim": [64, [63, True, "512"]],
+    "infinity_embed_dim": [4096, [4097, 1.5]],
     "embed_request_timeout_s": [30, [5]],
     "embed_batch_size": [10, [0]],
     "codex_mode": ["PLAIN", ["fancy", "", 5]],

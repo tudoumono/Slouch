@@ -52,6 +52,15 @@ def test_cfg_without_probe_uses_index_dim_and_never_touches_network(monkeypatch)
     assert calls == []
 
 
+@pytest.mark.parametrize("index_dim, expected", [(384, None), (64, 64), (None, None)],
+                         ids=["different", "same", "missing"])
+def test_cfg_without_probe_uses_index_dim_only_when_it_matches_the_requested_dim(monkeypatch, index_dim, expected):
+    calls = _no_network(monkeypatch)
+    ec = embeddings.cfg(None, system_settings={**_CUSTOM, "ollama_embed_dim": 64}, probe=False, index_dim=index_dim)
+    assert (ec["provider"], ec["requested_dim"], ec["dim"]) == ("ollama", 64, expected)
+    assert calls == []
+
+
 def test_cfg_returns_target_with_unknown_dim_when_probe_fails(monkeypatch):
     _no_network(monkeypatch)
     ec = embeddings.cfg(None, system_settings=_CUSTOM)

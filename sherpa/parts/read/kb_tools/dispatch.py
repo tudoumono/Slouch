@@ -75,6 +75,7 @@ def run_tool(name: str, args: dict, world: str, scope_paths,
     - `deadline`（省略可・`time.monotonic()` 系の絶対期限）: ツリー走査を伴うツール（`ripgrep_search`／`list_docs`／`glob_search`／`es_search`）へそのまま渡し、実行中の呼び出しを打ち切る。超過時は `grep_tool.GrepDeadlineExceeded`／`scope_infer.ScopeWalkDeadlineExceeded` を送出する（呼び出し元が 504 相当へ再分類する）。`graph_neighbors` の起点名の grep にも渡す。`graph_resolve`・`graph_impact` は入口で確かめ、Neo4j の 1 回の問い合わせの待ちを残りの時間までに縮める（過ぎたら同じ例外）。
     - `partial_on_deadline`（省略可・既定 False）: 真のとき、`ripgrep_search` と `graph_neighbors`（起点名の grep）は期限切れで例外にせず、期限までに見つけた分を `deadline_exceeded: true`・`truncated: true`・平文の `notice` つきで返す（MCP 経路）。偽なら期限切れは例外。
     - `tool_result_max_bytes`（省略可）: run 開始時に 1 回解決したツール結果 1 件あたりのバイト予算。本関数内のバイトクリップは全てこの実効値を使う。
+    - `args["derived_view"]`（`"rag"|"human"`・省略時 rag）: `ripgrep_search`・`read_around`・`read_doc` が見る本文。`"human"` は人向け MD だけを見て、行番号も人向け MD のもの。未知の値はエラー。型に出すのは MCP だけ（`derived_view.with_schema`）。
     - `should_stop`（省略可）: `pdf_page_ocr` の待ちをやめるかを聞く関数（窓口が鍵を閉じたら真）。
     - `graph_only`（省略可）: 真のとき `graph_neighbors` は `lens_service.neighbor_cards_graph_only`（grep をせず、起点は名前の一致で直接引く）を使う（MCP が `SHERPA_MCP_TOOLSET=plain` のときだけ）。
     設計: docs/design/codex.md「MCP の道具」

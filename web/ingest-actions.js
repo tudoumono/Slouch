@@ -56,11 +56,21 @@ function _updatePickbtnState() {
   b.title = busy ? '取り込みの実行中は登録できません' : '';
 }
 
+// 応答待ちの `/status`（world_id → Promise）。`loadInfinityStatus` が相乗りし、同じ状態を二重に取りに行かない。
+// `loadStat` 自身は相乗りしない: 操作の受付後に呼ばれるため、受付前に始まった古い応答を掴むと「実行中でない」と誤ってポーリングが始まらない。
+const _statusInFlight = new Map();
+function requestStatus(world_id) {
+  const request = api('GET', `/worlds/${encodeURIComponent(world_id)}/status`, undefined, {timeoutMs: 15000})
+    .finally(() => { if (_statusInFlight.get(world_id) === request) _statusInFlight.delete(world_id); });
+  _statusInFlight.set(world_id, request);
+  return request;
+}
+
 async function loadStat(world_id) {                   // 各行の状況を非同期で表示（実行中は自己ポーリング）
   const el = document.querySelector(`[data-stat="${world_id}"]`);
   if (!el) return;
   try {
-    const s = await api('GET', `/worlds/${encodeURIComponent(world_id)}/status`, undefined, {timeoutMs: 15000});
+    const s = await requestStatus(world_id);
     const detailOpen = el.dataset.reopen === '1' || !!el.querySelector('details.adv[open]');   // 読み直しで詳細（失敗の一覧）を閉じない
     delete el.dataset.reopen;
     const asOf = s.counts_as_of || s.last_synced_at;
@@ -71,6 +81,7 @@ async function loadStat(world_id) {                   // 各行の状況を非�
     const normal = el.closest('[data-wid]')?.querySelector('[data-refresh]');
     if (normal) normal.dataset.missing = String((s.ingest_notices || []).some(n => n.code === 'es_vectors_missing'));
     setIngestActions(world_id, s.actions);
+    globalThis.IngestResume?.status(world_id, s);
     _statusAlerts.set(world_id, statusAlertMessages(s));
     renderNoticeCenter();
     const running = s.ingest_active === true;
@@ -78,6 +89,9 @@ async function loadStat(world_id) {                   // 各行の状況を非�
     if (row) {
       if (running) row.dataset.updating = '1';
       else delete row.dataset.updating;
+      // graph 側の取得が後から終わっても判定できるよう、到達不可を行に残す。
+      if (s.source_reachable === false) row.dataset.sourceUnreachable = '1';
+      else delete row.dataset.sourceUnreachable;
       const graph = row.querySelector('[data-graph-rebuild]');
       if (graph && !graph.dataset.retry && !graph.tracking && graph.graphReady) {
         graph.disabled = running || s.source_reachable === false || !!row.querySelector('[data-source-recheck]');
@@ -136,7 +150,7 @@ async function refresh(world_id, choice) {
   const suffix = fill ? '?embedding=fill&confirm_cost=true' : choice === 'defer' ? '?embedding=defer'
     : ask || choice === 'confirmed' ? '?confirm_cost=true' : '';
   $('listmsg').innerHTML = '';
-  if (!fill && !await confirmDiskSpace($('listdisk'), { world_id })) return;
+  if (!await confirmDiskSpace($('listdisk'), fill ? { world_id, fill_only: true } : { world_id })) return;
   $('listmsg').innerHTML = Sherpa.progressHTML({label:'取り込みを受け付けています...'});
   try {
     // 更新は即受付・再取り込みは背景で継続する。進捗・完了は行のポーリング（loadStat）が示す。

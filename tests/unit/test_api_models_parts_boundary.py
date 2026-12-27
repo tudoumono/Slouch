@@ -50,7 +50,9 @@ def test_top_level_names_have_exactly_one_home():
     for m in _MODULES:
         for name in _top_level_names(_DIR / f"{m}.py"):
             assert homes.setdefault(name, m) == m, f"{name} が {homes[name]} と {m} の両方にある"
-    assert len(homes) == 146
+    assert {name: homes.get(name) for name in ("ResumeOption", "ResumePlanResponse")} == {
+        "ResumeOption": "folders", "ResumePlanResponse": "folders"}
+    assert len(homes) == 149
     loaded = _loaded()
     for name, owner in homes.items():
         others = [m for m, module in loaded.items() if m != owner and name in vars(module)]
@@ -70,7 +72,7 @@ def test_wire_datetime_is_one_object_everywhere():
 def test_type_hints_of_every_model_resolve():
     """全部のモデルの型注釈が、置き場所のモジュールで実行時に解決でき、モデルの組み立てが済んでいる。"""
     models = _models()
-    assert len(models) == 145
+    assert len(models) == 148
     for cls in models:
         try:
             typing.get_type_hints(cls, include_extras=True)
@@ -108,15 +110,19 @@ def test_app_response_models_are_the_classes_of_the_part():
     from fastapi.routing import APIRoute
 
     from sherpa import api
+    from sherpa.api_models import folders
 
     def _routes(routes):
         for r in routes:
             inner = getattr(r, "original_router", None)
             yield from _routes(inner.routes) if inner is not None else [r]
-    seen = 0
+    seen, resume = 0, {}
     for route in _routes(api.app.routes):
         model = getattr(route, "response_model", None) if isinstance(route, APIRoute) else None
         if isinstance(model, type) and model.__module__.startswith("sherpa.api_models."):
             assert getattr(sys.modules[model.__module__], model.__name__) is model, (route.path, model)
             seen += 1
-    assert seen == 52
+            if route.path == "/worlds/{wid}/resume-plan":
+                resume.update({method: model for method in route.methods})
+    assert resume == {"GET": folders.ResumePlanResponse, "POST": folders.WorldIngestAcceptedResponse}
+    assert seen == 55

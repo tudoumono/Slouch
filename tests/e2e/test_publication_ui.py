@@ -2,7 +2,7 @@
 import pytest
 from playwright.sync_api import expect
 
-from mock_api import install_api_mocks
+from mock_api import WORLD_STATUS_RESP, install_api_mocks
 
 
 def _setup(page, **updates):
@@ -286,6 +286,33 @@ def test_running_graph_shows_current_task_instead_of_actions(page, web_base_url)
     expect(page.locator('[data-graph-status][data-recovery-state="running"]')).to_contain_text("実行中")
     expect(page.locator("[data-graph-rebuild]")).to_be_hidden()
     expect(page.locator('[data-refresh="w1"]')).to_be_visible()
+
+
+def test_late_graph_state_keeps_rebuild_disabled_when_source_unreachable(page, web_base_url):
+    _setup(page)
+    page.route("**/worlds/w1/status", lambda r: r.fulfill(json={**WORLD_STATUS_RESP, "source_reachable": False}))
+    pending = []
+    page.route("**/worlds/w1/graph-rebuild", lambda r: pending.append(r))
+    page.goto(web_base_url + "/ingest.html?embed=1&section=folders")
+    row = page.locator('#list [data-wid="w1"]')
+    button = row.locator("[data-graph-rebuild]")
+    expect(row).to_have_attribute("data-source-unreachable", "1")
+    expect(row).to_contain_text("参照元フォルダに接続できません")
+    expect(button).to_have_js_property("graphReady", False)
+    for _ in range(50):
+        if pending:
+            break
+        page.wait_for_timeout(100)
+    assert pending and all(r.request.method == "GET" for r in pending)
+    for route in pending:
+        route.fulfill(json=dict(status="idle"))
+    # 読み取り中もボタンは無効なので、読み取りの完了を待ってから判定する。
+    expect(button).to_have_js_property("graphReady", True)
+    expect(button).to_be_disabled()
+    # 無効の理由が到達不可だけであることを確かめる。
+    expect(row.locator("[data-source-recheck]")).to_have_count(0)
+    expect(row).not_to_have_attribute("data-updating", "1")
+    expect(button).to_have_text("グラフのみ再構築")
 
 
 @pytest.mark.slow

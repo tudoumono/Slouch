@@ -3,6 +3,8 @@
 """
 from __future__ import annotations
 
+import re
+
 from fastapi import HTTPException
 
 from sherpa import store
@@ -50,6 +52,36 @@ def with_unfinished(message: str | None, unfinished: str | None) -> str | None:
     return note if message is None else f"{message}。{note}"
 
 
+def _initial_space_message(warnings: list[str]) -> str | None:
+    if not any(w.startswith("initial_space:") for w in warnings):
+        return None
+    from ..disk_estimate import GIB, PLACE_LABELS
+
+    def rounded_up(size):
+        return (size * 100 + GIB - 1) // GIB / 100
+
+    details = []
+    unknown = False
+    for warning in warnings:
+        match = re.fullmatch(r"initial_space:([0-9]{1,19}):([0-9]{1,19}):([01])(?::([a-z0-9,]{1,72}))?", warning)
+        if not match:
+            continue
+        need, free = int(match[1]), int(match[2])
+        if need <= free:
+            continue
+        names = "・".join(PLACE_LABELS[k] for k in (match[4] or "").split(",") if k in PLACE_LABELS)
+        missing = need - free
+        gap = f"約 {rounded_up(missing):.2f} GiB" if missing * 100 >= GIB else "0.01 GiB 未満"
+        details.append(f"{names}（必要な空きは約 {rounded_up(need):.2f} GiB、"
+                       f"空き {free * 100 // GIB / 100:.2f} GiB、不足 {gap}）")
+        unknown |= match[3] == "1"
+    if not details:
+        return None
+    note = "埋め込みの次元が不明なため上限で見積もっています。" if unknown else ""
+    return ("容量不足のため初回の取り込みを停止しました。" + "、".join(details)
+            + f"。{note}保存先の空きを確認してから「更新」を押してください。")
+
+
 def last_failure_message(status: str | None, warnings: list[str], blocked: list[dict]) -> str | None:
     """直近の失敗理由コードを、画面と API の利用者向けの一文へ畳み込む。"""
     if status != "failed":
@@ -58,6 +90,17 @@ def last_failure_message(status: str | None, warnings: list[str], blocked: list[
         return "検索データが使用中のため登録解除できませんでした。検索や資料の読み込みが終わってから再度お試しください。"
     if any(w.startswith("delete_failed:") for w in warnings):
         return "登録解除に失敗しました。処理状況と取り込みワーカーのログを確認してください。"
+    if refused := next((w for w in warnings if w.startswith("resume_refused:")), None):
+        from ..ingest import resume_control
+        return "条件を変えた再開を始めませんでした。" + resume_control.reason_text(refused.split(":", 1)[1])
+    if "disk_space_exhausted" in warnings:
+        from ..ingest import background
+        return background.DISK_SPACE_EXHAUSTED_MESSAGE
+    if "disk_space_unknown" in warnings:
+        from ..ingest import background
+        return background.low_disk_message(None)
+    if detail := _initial_space_message(warnings):
+        return detail
     low_disk = next((w for w in warnings if w.startswith("low_disk_stop:")), None)
     if low_disk:
         return ("前回の取り込みは、ディスクの空きが少ないため停止しました"
@@ -81,8 +124,9 @@ def last_failure_message(status: str | None, warnings: list[str], blocked: list[
         ("office_md", "Office 資料を読み取れませんでした"),
         ("reconvert_", "指定した資料を読み取り直せませんでした"),
         ("rebind_", "参照先を変更できませんでした"),
+        ("embedding_dim_unknown", "Ollama のモデルと接続先を確認してから登録してください"),
         ("infinity_unavailable", "割り当てた Infinity の埋め込みを確認できませんでした。「AI接続管理」で確認してから、"
-                                 "埋め込みを後回しにせずに登録してください"),
+                                 "もう一度登録してください"),
         ("unexpected_error", "想定外のエラーで最後まで終わりませんでした"),
     )
     for prefix, message in mappings:

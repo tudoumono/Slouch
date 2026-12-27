@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from .. import doc_text, json_io, scope_infer
+from .. import doc_text, json_io, scope_infer, table_rows
 from ..ingest import importance, text_kind
 from . import rag_chunks, row_groups
 
@@ -87,8 +87,11 @@ def _iter_doc_chunk_records(world: str, d: dict, derived: Path | None, rag_exts:
                 if reason is None:
                     seen, reason = rag_chunks._rag_chunks_validate(rag_path, anchors, rel, keep=rows)
                 if reason is None and seen:  # 有効かつ 1 件以上
+                    max_rows = table_rows.for_world(world)
+
                     def _rag_chunk_iter(rag_path=rag_path, anchors=anchors, meta=meta, no_embed=no_embed, rows=rows or None):
-                        for cid_key, body, text, skip in row_groups._iter_rag_chunk_entries(rag_path, rel, anchors, meta, rows):
+                        entries = row_groups._iter_rag_chunk_entries(rag_path, rel, anchors, meta, rows, max_rows=max_rows)
+                        for cid_key, body, text, skip in entries:
                             yield cid_key, body, text, no_embed or skip
                     return _rag_chunk_iter(), None
                 if reason is not None:

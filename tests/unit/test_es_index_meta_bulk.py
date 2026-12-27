@@ -108,14 +108,14 @@ def test_bulk_batches_applies_embedding_from_vec_by_idx(monkeypatch):
     batches = es_bulk._bulk_batches(["a", "b"], [{"doc_id": "d", "text": "t1"}, {"doc_id": "d", "text": "t2"}],
                                      {0: [0.1, 0.2]})
     docs = [json.loads(ln) for b in batches for i, ln in enumerate(b.strip().split("\n")) if i % 2 == 1]
-    assert docs[0].get("embedding") == [64, 127] and "embedding" not in docs[1]
+    assert docs[0].get("embedding") == "407f" and "embedding" not in docs[1]
 
 
 def test_bulk_batches_with_vectors_keep_the_json_text_and_byte_limit(monkeypatch):
     vec = [*range(-127, 128)]
     ids = ["資料/甲.md#1", "資料/甲.md#2"]
     bodies = [{"doc_id": "甲", "text": '引用"と\n改行}'}, {"doc_id": "乙", "text": "本文"}]
-    pairs = [json.dumps({"index": {"_id": i}}) + "\n" + json.dumps({**b, "embedding": vec}, ensure_ascii=False) + "\n"
+    pairs = [json.dumps({"index": {"_id": i}}) + "\n" + json.dumps({**b, "embedding": bytes(x % 256 for x in vec).hex()}, ensure_ascii=False) + "\n"
              for i, b in zip(ids, bodies)]
     total = sum(len(p.encode("utf-8")) for p in pairs)
     monkeypatch.setattr(es_bulk, "_ES_BULK_BATCH_MAX_BYTES", total)

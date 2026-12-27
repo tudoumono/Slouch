@@ -97,6 +97,19 @@ def begin(c, world, slot):
         raise _error(409, "公開状態が変わりました。もう一度確認してください。")
 
 
+def save_resumed(c, world, data, live, actor):
+    """公開前の登録で使う設定を `live` に替え、保存した公開状態を返す。公開状態の無い登録では作る。
+    守ること: `locked` の中で、まだ公開していないと確かめてから呼ぶ。"""
+    if data is None:
+        with c.transaction():
+            begin(c, world, live)
+            store._audit_insert(c, actor, "publication.resume", "world", world, detail={"slot": live["slot"]})
+        return _read(c, world)
+    changed = {**data, "live": live}
+    save(c, changed, actor, "resume", target=live)
+    return changed
+
+
 def save(c, data, actor, action, *, target=None, items=None, failed=False):
     world = data["world"]
     if items is not None and action != "recheck":
@@ -172,6 +185,7 @@ def _updated(world, data, expected):
     target.setdefault("metrics", {})["vectors_missing"] = missing_vectors.count_missing_vectors(world)
     target.update(id=str(uuid.uuid4()), sig=sig, access=access, updated_at=now(), status="ready")
     target["published_at"] = target.get("published_at") or target["updated_at"]
+    target.pop("resume", None)
     return data, items
 
 

@@ -13,16 +13,7 @@
    "doc": {
     "branch": "office",
     "doc_id": "4期/01_標準/消費税法.md",
-    "embedding": [
-     124,
-     86,
-     -38,
-     60,
-     11,
-     3,
-     127,
-     -120
-    ],
+    "embedding": "7c56da3c0b037f88",
     "ext": ".md",
     "line": 1,
     "scopes": [
@@ -39,16 +30,7 @@
    "doc": {
     "branch": "office",
     "doc_id": "4期/01_標準/経理コーディング規約.md",
-    "embedding": [
-     83,
-     51,
-     51,
-     4,
-     -127,
-     17,
-     -4,
-     -49
-    ],
+    "embedding": "533333048111fccf",
     "ext": ".md",
     "line": 1,
     "scopes": [
@@ -65,16 +47,7 @@
    "doc": {
     "branch": "office",
     "doc_id": "4期/01_標準/設計標準.md",
-    "embedding": [
-     -26,
-     -124,
-     -15,
-     -52,
-     -127,
-     -10,
-     83,
-     -78
-    ],
+    "embedding": "e684f1cc81f653b2",
     "ext": ".md",
     "line": 1,
     "scopes": [
@@ -91,16 +64,7 @@
    "doc": {
     "branch": "office",
     "doc_id": "4期/02_保守/03_運用手順/月次手数料バッチ運用手順.md",
-    "embedding": [
-     117,
-     124,
-     74,
-     127,
-     80,
-     -10,
-     -118,
-     99
-    ],
+    "embedding": "757c4a7f50f68a63",
     "ext": ".md",
     "line": 1,
     "scopes": [
@@ -118,16 +82,7 @@
    "doc": {
     "branch": "office",
     "doc_id": "4期/02_保守/03_運用手順/締めバッチ運用手順.md",
-    "embedding": [
-     115,
-     118,
-     -78,
-     -82,
-     -127,
-     92,
-     -23,
-     100
-    ],
+    "embedding": "7376b2ae815ce964",
     "ext": ".md",
     "line": 1,
     "scopes": [
@@ -145,16 +100,7 @@
    "doc": {
     "branch": "office",
     "doc_id": "4期/02_設計/01_基本設計/代理店手数料機能設計書.md",
-    "embedding": [
-     -88,
-     41,
-     102,
-     127,
-     -18,
-     10,
-     -124,
-     -92
-    ],
+    "embedding": "a829667fee0a84a4",
     "ext": ".md",
     "line": 1,
     "scopes": [
@@ -172,16 +118,7 @@
    "doc": {
     "branch": "office",
     "doc_id": "4期/02_設計/01_基本設計/売上計上機能設計書.md",
-    "embedding": [
-     127,
-     -28,
-     36,
-     68,
-     -127,
-     -86,
-     94,
-     -69
-    ],
+    "embedding": "7fe4244481aa5ebb",
     "ext": ".md",
     "line": 1,
     "scopes": [
@@ -199,16 +136,7 @@
    "doc": {
     "branch": "office",
     "doc_id": "4期/02_設計/01_基本設計/帳票定義_売上日報.md",
-    "embedding": [
-     110,
-     55,
-     25,
-     80,
-     127,
-     84,
-     -109,
-     91
-    ],
+    "embedding": "6e3719507f54935b",
     "ext": ".md",
     "line": 1,
     "scopes": [
@@ -226,16 +154,7 @@
    "doc": {
     "branch": "office",
     "doc_id": "4期/02_設計/01_基本設計/帳票定義_手数料明細書.md",
-    "embedding": [
-     -1,
-     -119,
-     127,
-     109,
-     -50,
-     -28,
-     10,
-     -104
-    ],
+    "embedding": "ff897f6dcee40a98",
     "ext": ".md",
     "line": 1,
     "scopes": [
@@ -253,16 +172,7 @@
    "doc": {
     "branch": "office",
     "doc_id": "4期/02_設計/01_基本設計/帳票定義_旧売上.md",
-    "embedding": [
-     71,
-     -30,
-     74,
-     -109,
-     -48,
-     -127,
-     85,
-     -42
-    ],
+    "embedding": "47e24a93d08155d6",
     "ext": ".md",
     "line": 1,
     "scopes": [
@@ -280,16 +190,7 @@
    "doc": {
     "branch": "office",
     "doc_id": "4期/02_設計/01_基本設計/帳票定義_納品書.md",
-    "embedding": [
-     127,
-     81,
-     -114,
-     -97,
-     65,
-     122,
-     7,
-     56
-    ],
+    "embedding": "7f518e9f417a0738",
     "ext": ".md",
     "line": 1,
     "scopes": [
@@ -307,16 +208,7 @@
    "doc": {
     "branch": "office",
     "doc_id": "4期/02_設計/01_基本設計/帳票定義_請求書.md",
-    "embedding": [
-     -9,
-     83,
-     -36,
-     -83,
-     17,
-     -18,
-     -127,
-     28
-    ],
+    "embedding": "f753dcad11ee811c",
     "ext": ".md",
     "line": 1,
     "scopes": [
@@ -334,16 +226,7 @@
    "doc": {
     "branch": "office",
     "doc_id": "4期/02_設計/01_基本設計/手数料計算仕様書.md",
-    "embedding": [
-     -17,
-     -19,
-     -5,
-     -20,
-     88,
-     -127,
-     53,
-     -7
-    ],
+    "embedding": "efedfbec588135f9",
     "ext": ".md",
     "line": 1,
     "scopes": [
@@ -361,16 +244,7 @@
    "doc": {
     "branch": "office",
     "doc_id": "4期/02_設計/01_基本設計/税計算仕様書.md",
-    "embedding": [
-     3,
-     -18,
-     9,
-     21,
-     -70,
-     5,
-     -72,
-     -127
-    ],
+    "embedding": "03ee0915ba05b881",
     "ext": ".md",
     "line": 1,
     "scopes": [
@@ -388,16 +262,7 @@
    "doc": {
     "branch": "office",
     "doc_id": "4期/02_設計/01_基本設計/見積機能設計書.md",
-    "embedding": [
-     -110,
-     68,
-     -127,
-     -35,
-     -66,
-     -50,
-     -2,
-     39
-    ],
+    "embedding": "924481ddbecefe27",
     "ext": ".md",
     "line": 1,
     "scopes": [
@@ -415,16 +280,7 @@
    "doc": {
     "branch": "office",
     "doc_id": "4期/02_設計/01_基本設計/請求機能設計書.md",
-    "embedding": [
-     49,
-     67,
-     110,
-     127,
-     -36,
-     -123,
-     -84,
-     107
-    ],
+    "embedding": "31436e7fdc85ac6b",
     "ext": ".md",
     "line": 1,
     "scopes": [
@@ -442,16 +298,7 @@
    "doc": {
     "branch": "office",
     "doc_id": "4期/02_設計/01_基本設計/請求機能設計書_旧.md",
-    "embedding": [
-     119,
-     -84,
-     5,
-     11,
-     62,
-     127,
-     111,
-     -47
-    ],
+    "embedding": "77ac050b3e7f6fd1",
     "ext": ".md",
     "line": 1,
     "scopes": [
@@ -469,16 +316,7 @@
    "doc": {
     "branch": "office",
     "doc_id": "4期/02_設計/01_基本設計/顧客マスタ機能設計書.md",
-    "embedding": [
-     67,
-     88,
-     108,
-     80,
-     -127,
-     5,
-     99,
-     63
-    ],
+    "embedding": "43586c508105633f",
     "ext": ".md",
     "line": 1,
     "scopes": [
@@ -496,16 +334,7 @@
    "doc": {
     "branch": "office",
     "doc_id": "4期/04_運用/手数料改定障害記録.md",
-    "embedding": [
-     54,
-     12,
-     -55,
-     -50,
-     97,
-     113,
-     11,
-     -127
-    ],
+    "embedding": "360cc9ce61710b81",
     "ext": ".md",
     "line": 1,
     "scopes": [
@@ -522,16 +351,7 @@
    "doc": {
     "branch": "office",
     "doc_id": "4期/04_運用/障害記録.md",
-    "embedding": [
-     62,
-     63,
-     106,
-     -26,
-     -106,
-     -127,
-     -123,
-     0
-    ],
+    "embedding": "3e3f6ae696818500",
     "ext": ".md",
     "line": 1,
     "scopes": [
@@ -587,7 +407,7 @@
       "embed_model": "golden-8",
       "embed_provider": "golden",
       "human_md_sig": "<SIG>",
-      "mapping_version": "15",
+      "mapping_version": "16",
       "quant": "byte_maxabs_v1",
       "source_excluded": true,
       "world_id": "v1"
@@ -648,15 +468,21 @@
        "type": "object"
       },
       "logical_record_id": {
+       "doc_values": false,
+       "index": false,
        "type": "keyword"
       },
       "next_chunk_id": {
+       "doc_values": false,
+       "index": false,
        "type": "keyword"
       },
       "parent_id": {
        "type": "keyword"
       },
       "previous_chunk_id": {
+       "doc_values": false,
+       "index": false,
        "type": "keyword"
       },
       "record_identity_values": {
@@ -671,6 +497,8 @@
        "type": "object"
       },
       "row_group_head_chunk_id": {
+       "doc_values": false,
+       "index": false,
        "type": "keyword"
       },
       "row_group_identifier_rows": {
@@ -684,6 +512,8 @@
        "type": "keyword"
       },
       "section_path": {
+       "doc_values": false,
+       "index": false,
        "type": "keyword"
       },
       "text": {
@@ -704,6 +534,7 @@
     },
     "settings": {
      "index": {
+      "codec": "best_compression",
       "merge.policy.max_merge_at_once": 4,
       "merge.policy.segments_per_tier": 4,
       "refresh_interval": "-1",
@@ -746,7 +577,7 @@
      "embed_provider": "golden",
      "human_md_sig": "<SIG>",
      "ingest_no": 1,
-     "mapping_version": "15",
+     "mapping_version": "16",
      "quant": "byte_maxabs_v1",
      "settings_sig": "44136fa355b3678a",
      "source_excluded": true,

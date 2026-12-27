@@ -14,7 +14,7 @@ from fastapi import HTTPException
 
 from sherpa import (
     corpus_docs,
-    disk_estimate,
+    disk_estimate_dim,
     embed_config,
     embed_request,
     embeddings,
@@ -148,13 +148,18 @@ def _not_registered(env):
     env.system["ai_registry"][URL]["models"] = []
 
 
+def _unsupported_dimension(env):
+    env.system["infinity_embed_dim"] = 128
+
+
 def _down(env):
     env.down = True
 
 
 @pytest.mark.parametrize(("arrange", "embedding", "sends"), [
+    (_unsupported_dimension, "normal", True), (_unsupported_dimension, "defer", True),
     (_not_allowed, "normal", False), (_not_registered, "normal", False), (_down, "normal", True),
-    (lambda env: None, "defer", False)])
+    (_down, "defer", True), (_not_registered, "defer", False)])
 def test_unusable_infinity_stops_registration_without_another_destination(env, arrange, embedding, sends):
     arrange(env)
     run = _register(env, embedding)
@@ -308,7 +313,7 @@ def test_only_the_first_ingest_confirms_the_publication_with_the_run(env, record
         assert state.first_update(env.world, "sig") is None
 
 
-def test_deferred_first_registration_is_refused_before_it_is_queued(env, monkeypatch):
+def test_deferred_first_registration_does_not_send_before_it_is_queued(env, monkeypatch):
     queued = []
     monkeypatch.setattr(base, "_current_user", lambda request: {"uid": "admin1"})
     monkeypatch.setattr(base, "_require_admin", lambda user: None)
@@ -316,20 +321,48 @@ def test_deferred_first_registration_is_refused_before_it_is_queued(env, monkeyp
     monkeypatch.setattr(dispatch, "_dispatch", lambda *a, **k: queued.append(a) or (1, True))
     request = models.WorldReq(path="/sample", label="sample", world_id=env.world)
 
-    with pytest.raises(HTTPException, match="次元が未確認") as refused:
-        registry.world_create(request, None, defer_embedding=True)
-    assert refused.value.status_code == 409 and queued == [] and env.sent == []
+    registry.world_create(request, None, defer_embedding=True)
+    assert len(queued) == 1 and env.sent == []
 
     registry.world_create(request, None)
     env.system["ai_assignments"] = {}
     registry.world_create(request, None, defer_embedding=True)
-    assert len(queued) == 2
+    assert len(queued) == 3
 
 
-def test_estimate_before_registration_does_not_probe_the_previous_provider(env, monkeypatch):
-    monkeypatch.setattr(embeddings, "cfg", lambda *a, **k: {"provider": "ollama", "model": "m", "dim": None})
-    env.system["ai_assignments"], assigned = {}, env.system["ai_assignments"]
-    assert disk_estimate._embed_dim(None) == (4096, False)
-    env.system["ai_assignments"] = assigned
+def test_estimate_before_registration_measures_only_the_assigned_destination(env, monkeypatch):
+    """登録前の見積もりは、割り当て先の次元を測る。測れないときだけ最大側で見て、分かっていないと返す。"""
     monkeypatch.setattr(embeddings, "cfg", lambda *a, **k: pytest.fail("登録前に従来の接続先へ次元を確認した"))
-    assert disk_estimate._embed_dim(None) == (4096, False)
+    assert disk_estimate_dim.embed_dim(None) == (4, True) and _only_infinity(env)
+    env.down = True
+    assert disk_estimate_dim.embed_dim(None) == (4096, False)
+    env.down, sent = False, len(env.sent)
+    env.system["ollama_allowlist"] = []
+    assert disk_estimate_dim.embed_dim(None) == (4096, False) and len(env.sent) == sent
+    env.system["ai_assignments"] = {}
+    monkeypatch.setattr(embeddings, "cfg", lambda *a, **k: {"provider": "ollama", "model": "m", "dim": None})
+    assert disk_estimate_dim.embed_dim(None) == (4096, False)
+
+
+def test_registered_folder_uses_the_live_destination_for_the_estimate(env, monkeypatch):
+    """登録済みのフォルダの見積もりは、公開中の側の接続先とモデルで判断し、全体の設定の接続先へ問い合わせない。"""
+    _register(env)
+    env.system["ai_assignments"] = {}
+    env.sent.clear()
+    with binding.select(env.world, state.read(env.world)["live"]):
+        assert disk_estimate_dim.embed_dim(env.world) == (4, True)
+        env.system["ollama_allowlist"] = []      # 公開中の接続先が使えなくても、次元は少なく見積もらない
+        assert disk_estimate_dim.embed_dim(env.world) == (4, True)
+    assert not env.sent
+
+
+def test_deferred_ollama_stops_before_conversion_if_dimension_unknown(env, monkeypatch):
+    env.system["ai_assignments"] = {}
+    monkeypatch.setattr(embed_config, "_ollama_dim_cache", {})
+    monkeypatch.setattr(embed_config, "_ollama_dim_failed", {})
+    monkeypatch.setattr(llm, "post_json", lambda *a, **kw: {"data": []})
+    run = _register(env, "defer")
+    assert run["status"] == "failed" and not env.seen and not env.rows
+    flags = run["extraction_snapshot"]["flags"]
+    assert [f["reason"] for f in flags] == ["embedding_dim_unknown"]
+    assert "Ollama" in last_failure_message("failed", ["embedding_dim_unknown"], flags)

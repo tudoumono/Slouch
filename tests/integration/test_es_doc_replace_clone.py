@@ -34,8 +34,11 @@ class _Spy:
 
     def __init__(self, real):
         self.real, self.log, self.fail_if = real, [], None
+        self.scans = []   # 開いた走査（scroll）の `(log の位置, path, body)`
 
     def __call__(self, method, path, body=None, **kw):
+        if "/_search?scroll=" in path:
+            self.scans.append((len(self.log), path, body))
         self.log.append((method, path))
         if self.fail_if and self.fail_if(method, path, body, len(self.log)):
             raise urllib.error.URLError("injected")
@@ -302,13 +305,21 @@ def test_cache_cleanup_is_skipped_when_too_many_chunks_changed(env, monkeypatch)
     monkeypatch.setattr(doc_replace, "_SCROLL_PAGE", 1)
     cached = lambda t: bool(embed_cache._embed_cache_lookup_batch(world, [embed_cache._chunk_key(_EC, t)], _EC["dim"]))   # noqa: E731
     assert cached("oldword 行1")
-    del spy.log[:]
-    assert "error" not in _replace(world, texts, tmp_path)
+    del spy.log[:], spy.scans[:]
+    r = _replace(world, texts, tmp_path)
+    assert "error" not in r and (r["chunks"], r["deleted"], r["doc_count"]) == (7, 0, 12)
     assert not any(path.endswith("/_search") for _method, path in spy.log)
-    opened = next(i for i, (_m, path) in enumerate(spy.log) if path == f"/{old_index}/_search?scroll=1m")
-    closed = next(i for i, (m, path) in enumerate(spy.log) if i > opened and m == "DELETE" and path == "/_search/scroll")
-    assert [path for _m, path in spy.log[opened + 1:closed]] == ["/_search/scroll"] * 2     # 3 件目の候補で打ち切る
-    assert _docs(world, "a.md") == _ids("a.md", _NEW) and cached("oldword 行1") and cached("newword 行1")
+    # 公開中の索引は OCR の鍵を控えるときにも読まれるので、順番ではなく問い合わせの中身でキー集めの走査を見分ける
+    key_query = doc_replace._doc_query("a.md", vectors=True)
+    opened = [i for i, path, body in spy.scans if path == f"/{old_index}/_search?scroll=1m" and body["query"] == key_query]
+    assert len(opened) == 1                                                                # 0 件なら掃除の確かめ自体に入っていない
+    closes = [i for i, (m, path) in enumerate(spy.log) if m == "DELETE" and path == "/_search/scroll"]
+    closed = next(i for i in closes if i > opened[0])
+    assert [path for _m, path in spy.log[opened[0] + 1:closed]] == ["/_search/scroll"] * 2  # 3 件目の候補で打ち切る
+    assert len(closes) == len(spy.scans)                                                   # 開いた走査を閉じ漏らさない
+    assert _docs(world, "a.md") == _ids("a.md", _NEW)
+    assert {k: v for k, v in _docs(world).items() if not k.startswith("a.md")} == others
+    assert all(cached(t) for t in [*_OLD.splitlines(), *_NEW.splitlines()])
 
 
 def test_one_mismatched_document_discards_the_clone_of_a_multi_document_replace(env, monkeypatch):

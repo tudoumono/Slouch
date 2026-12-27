@@ -9,7 +9,7 @@ import time
 
 import pytest
 
-from sherpa import corpus_docs, doc_text, worlds, embeddings; from sherpa.es import embed_cache, embed_fill, embed_keep, indices, checkpoints, bulk, base as es_base, build, missing_vectors, freshness, search
+from sherpa import corpus_docs, doc_text, worlds, embed_request, embeddings; from sherpa.es import embed_cache, embed_fill, embed_keep, indices, checkpoints, bulk, base as es_base, build, missing_vectors, freshness, search
 from sherpa import es_publish
 from sherpa.ingest import background
 from tests._replace_row import offline_row
@@ -27,7 +27,8 @@ def env(monkeypatch, tmp_path):
     if not es_base.available():
         pytest.skip("ES 未起動")
     world = f"alias-rebuild-{tmp_path.name[-8:]}".lower()
-    state = {"texts": {}, "embed_calls": [], "embed_fail_calls": set(), "embed_all_fail": False}
+    state = {"texts": {}, "embed_calls": [], "embed_fail_calls": set(), "embed_all_fail": False,
+             "embed_refused": set()}                            # この語を含む文だけを、接続先が個別に拒んだ扱いにする
 
     def docs(*a, **k):
         return [{"name": n, "md_path": None, "top_scope": "t", "branch": "office"} for n in state["texts"]]
@@ -42,7 +43,7 @@ def env(monkeypatch, tmp_path):
         state["embed_calls"].append(list(texts))
         if state["embed_all_fail"] or len(state["embed_calls"]) in state["embed_fail_calls"]:
             return None
-        return [_vec(t) for t in texts]
+        return [embed_request.ISOLATED if any(m in t for m in state["embed_refused"]) else _vec(t) for t in texts]
 
     monkeypatch.setattr(embeddings, "embed", fake_embed)
     monkeypatch.setattr(embed_fill, "_EMBED_FLUSH_CHUNKS", 3)
@@ -307,12 +308,42 @@ def test_resume_after_stop_does_not_ask_the_destination_for_cached_vectors(env, 
     assert r["reused"] == len(sent_first) and r["vectors"] is True
 
 
-def test_failed_group_is_indexed_without_vector_and_found_by_fulltext(env):
+@pytest.mark.parametrize("fault, lost", [
+    ({"embed_fail_calls": {2}}, 3),                             # 2 つ目のまとまり（3 件）だけ、理由の分からない失敗
+    ({"embed_all_fail": True}, 10),
+    ({"embed_refused": {"uniq"}}, 10),                          # 全件の拒否は、個別の入力のせいとみなさない
+], ids=["one_group_failed", "all_failed", "all_refused"])
+def test_unexplained_or_wide_failure_keeps_the_old_index_and_the_next_update_resumes(env, fault, lost):
+    world, st = env
+    st["texts"] = {"o.md": "walrus"}                             # 数字や綴りを共有すると、分かち書きした断片で新旧の両方に当たる
+    build.index_world(world, content_sig="s1", row=offline_row(world))
+    old = indices._alias_targets(world)
+    assert len(old) == 1
+    st["texts"] = {f"d{i}.md": f"pigeon uniq{i}x" for i in range(10)}
+    st["embed_calls"].clear()
+    st.update(fault)
+    r = build.index_world(world, content_sig="s2", row=offline_row(world))
+    assert r["error"] == "embedding_incomplete" and r["embed_failed"] == lost
+    assert r["indexed"] == 0 and "vectors_missing" not in r
+    assert indices._alias_targets(world) == old and _physicals(world) == old
+    assert _hits(world, "walrus") == ["o.md"] and _hits(world, "pigeon") == []
+    assert _count_where(world, {"match_all": {}}) == 1           # 検索語に頼らず、新しい文書が混ざっていないことを確かめる
+    assert indices._index_meta(world)["content_sig"] == "s1" and freshness.needs_reindex(world, "s2")
+    st.update(embed_fail_calls=set(), embed_all_fail=False, embed_refused=set())
+    r = build.index_world(world, content_sig="s2", row=offline_row(world))
+    assert r.get("error") is None and r["indexed"] == 10 and "vectors_missing" not in r
+    assert r["embedded"] == lost and r["reused"] == 10 - lost    # 取れていた分はキャッシュから続ける
+    assert _hits(world, "walrus") == [] and _hits(world, "pigeon") == sorted(st["texts"])
+    assert _count_where(world, {"match_all": {}}) == 10
+
+
+def test_isolated_chunks_are_indexed_without_vector_and_found_by_fulltext(env):
     world, st = env
     st["texts"] = {f"d{i}.md": f"partial08 uniq{i}x" for i in range(10)}
-    st["embed_fail_calls"] = {2}                                # 2 つ目のまとまり（3 件）だけ失敗
+    st["embed_refused"] = {"uniq3x", "uniq4x", "uniq5x"}        # この 3 件だけが個別に拒まれる
     r = build.index_world(world, content_sig="s1", row=offline_row(world))
     assert r.get("error") is None and r["vectors_missing"] == 3 and "embed_degraded" not in r
+    assert r["embed_partial_failure"] is True and r["embed_metrics"]["isolated"] == 3
     assert _count_where(world, {"match_all": {}}) == 10
     assert _count_where(world, {"term": {"vector_status": "missing"}}) == 3
     assert _count_where(world, {"exists": {"field": "embedding"}}) == 7
@@ -328,10 +359,10 @@ def test_failed_group_is_indexed_without_vector_and_found_by_fulltext(env):
 def test_fill_missing_vectors_fills_once_without_duplicates(env):
     world, st = env
     st["texts"] = {f"d{i}.md": f"fill09 uniq{i}x" for i in range(10)}
-    st["embed_fail_calls"] = {2}
-    build.index_world(world, content_sig="s1", row=offline_row(world))
+    st["embed_refused"] = {"uniq3x", "uniq4x", "uniq5x"}
+    assert build.index_world(world, content_sig="s1", row=offline_row(world))["vectors_missing"] == 3
     texts_before = _texts(world)
-    st["embed_fail_calls"] = set()
+    st["embed_refused"] = set()
     st["embed_calls"].clear()
     embed_fill._embed_failed_at.clear()
     r = missing_vectors.fill_missing_vectors(world, ingest_no=1)
@@ -349,15 +380,16 @@ def test_fill_missing_vectors_fills_once_without_duplicates(env):
 
 def test_fill_missing_vectors_leaves_unobtained_and_respects_cooldown_and_stop(env, monkeypatch):
     world, st = env
-    st["texts"] = {f"d{i}.md": f"keep10 uniq{i}x" for i in range(4)}
-    st["embed_all_fail"] = True
+    st["texts"] = {f"d{i}.md": f"keep10 uniq{i}x" for i in range(10)}
+    st["embed_refused"] = {f"uniq{i}x" for i in range(4)}
     r = build.index_world(world, content_sig="s1", row=offline_row(world))
-    assert r["vectors_missing"] == 4 and r["embed_degraded"] is True
+    assert r.get("error") is None and r["vectors_missing"] == 4
+    st["embed_refused"] = set()
+    st["embed_all_fail"] = True
+    assert missing_vectors.fill_missing_vectors(world, ingest_no=1) == {"available": True, "filled": 0, "missing": 4}   # 取れなければ missing のまま
     st["embed_calls"].clear()
     assert missing_vectors.fill_missing_vectors(world, ingest_no=1)["skipped"] == "embed_recently_failed"   # 失敗の直後は叩き直さない
     assert st["embed_calls"] == []
-    embed_fill._embed_failed_at.clear()
-    assert missing_vectors.fill_missing_vectors(world, ingest_no=1) == {"available": True, "filled": 0, "missing": 4}   # 取れなければ missing のまま
     st["embed_all_fail"] = False
     embed_fill._embed_failed_at.clear()
     flag = {"on": True}

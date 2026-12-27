@@ -215,7 +215,7 @@ class FakeEs:
             return _Resp({"idx": {"mappings": {"_meta": meta}}})
         if kind == "parent":
             ids = spec.get("parent") or []
-            return _Resp({"hits": {"hits": [{"_id": i, "_source": {"chunk_id": i}} for i in ids]}})
+            return _Resp({"hits": {"hits": [{"fields": {"chunk_id": [i]}} for i in ids]}})
         if kind == "kw":
             return _Resp({"hits": {"hits": [{"_id": i, "highlight": hl} for i, hl in spec.get("kw") or []]}})
         return _Resp({"hits": {"hits": [_es_hit(h) for h in spec.get(kind) or []]}})
@@ -229,7 +229,7 @@ class FakeEs:
         if path.endswith("/_mapping"):
             return "mapping"
         text = json.dumps(body or {}, ensure_ascii=False)
-        if '"parent_id"' in text and '"terms"' in text and '"_source": ["chunk_id"]' in text:
+        if '"parent_id"' in text and '"terms"' in text and '"docvalue_fields": ["chunk_id"]' in text:
             return "parent"
         if '"ids"' in text:
             return "kw"

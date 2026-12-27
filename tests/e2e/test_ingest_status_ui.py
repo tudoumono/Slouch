@@ -237,11 +237,21 @@ def test_fill_requires_confirmation_and_only_requests_missing_vectors(page, web_
 
     page.route("**/worlds/w1/refresh**", capture)
     page.locator(".folder-embedding summary").click()
+    estimates = []
+
+    def estimate(route):
+        estimates.append(route.request.post_data_json)
+        _fulfill(route, {"state": "ready", "mode": "fill", "status": "short", "missing": 5, "lines": []})
+
+    page.route("**/worlds/disk-estimate", estimate)
     fill = page.locator('[data-choice="fill"]')
     page.once("dialog", lambda dialog: dialog.dismiss())
     fill.click()
     assert not calls
     page.once("dialog", lambda dialog: dialog.accept())
     fill.click()
+    expect(page.locator("#listdisk")).to_contain_text("5 件")
+    assert estimates == [{"world_id": "w1", "fill_only": True}] and not calls
+    page.locator("#listdisk").get_by_text("それでも始める").click()
     expect(page.locator("#listmsg")).to_contain_text(ACCEPTED)
     assert calls == ["embedding=fill&confirm_cost=true"]

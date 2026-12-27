@@ -10,25 +10,24 @@ from __future__ import annotations
 import logging
 import math
 import os
-import re
 import shutil
 import subprocess
 import tempfile
 import threading
 import time
-import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import es_publish, log_files, log_setup, scope_infer, store, worlds; from .es import indices
+from . import disk_estimate_dim, embed_config, es_publish, log_files, log_setup, scope_infer, store, table_rows, worlds; from .es import embed_cache, indices
 from .ingest import text_kind; from .ingest.derived import base, ocr_routes
 from .ingest.analyzers import registry as analyzer_registry
 from .ingest.archive_extract import archive_kind
-from .ingest.ooxml import word as ooxml_word
+from .disk_sources import COEFS, FAMILIES, MB, _DERIVED_FILE_BYTES, add_xlsx_vectors, count_ooxml_media, measure_ooxml, xlsx_vectors
+from . import disk_estimate_cache
+from .disk_estimate_cache import _cache_row_bytes, _f32_row_bytes, _uses_large_cache_pages
 
 _log = logging.getLogger("sherpa")
 
-MB = 1_000_000
 GIB = 1024 ** 3
 
 # ---- 係数（この Mac での実測から安全側に丸めた固定値。根拠は設計書の表） ----
@@ -38,21 +37,18 @@ TIGHT_FACTOR = 1.2
 # ES は使用率が 90% を超えると新しい索引を作れなくなる（ES 側の既定）ため、取り込み後の使用率がこれ以上なら「余裕が少ない」に上げる。
 ES_WATERMARK = 0.90
 
-# 派生物（md／rag／ir）の 1 ファイルあたり固定分（サイドカー約 9 本×4KB）と、検索キャッシュ等の全ファイル共通分。
-_DERIVED_FILE_BYTES = 40 * 1024
 _DERIVED_ALL_FILE_BYTES = 512
 # 変換結果のキャッシュは派生物とハードリンクで同じ実体を共有する。リンク分のメタ情報として派生物の 2% を足す。
 _CONV_CACHE_OVERHEAD = 0.02
 
 # 埋め込み（1 次元 1 バイトで持つ）: ES は取り込みが終わって詰めた後で 1 次元あたり 3.5B（ベクトル本体と HNSW。_source には入らない）、
-# 取り込み中は一時的な写し（recovery source）で膨らむので終わった後の 1.5 倍で見る。
+# 取り込み中は一時的な写し（recovery source）で膨らむので終わった後の 2.5 倍で見る。
 # 埋め込みキャッシュ（SQLite）は 1 次元 1B ＋ 1 行ぶんの固定分。
 _ES_VECTOR_BYTES_PER_DIM = 3.5
 _ES_PEAK_FACTOR = es_publish.ES_PEAK_FACTOR
-_EMBED_CACHE_BYTES_PER_DIM = 1
-_EMBED_CACHE_ROW_BYTES = 700
-# 埋め込みの次元を設定から読めないときの値（OpenAI の既定次元＝最大側）。
-_DEFAULT_EMBED_DIM = 1536
+_EMBED_CACHE_BYTES_PER_DIM = disk_estimate_cache._EMBED_CACHE_BYTES_PER_DIM
+_EMBED_CACHE_ROW_BYTES = disk_estimate_cache._EMBED_CACHE_ROW_BYTES
+_F32_PAGE_BYTES = disk_estimate_cache._F32_PAGE_BYTES
 
 # Neo4j: ストアの下限（トランザクションログのセグメント等）とファイルあたりの目安。
 _NEO4J_FIXED_INITIAL = GIB
@@ -63,6 +59,12 @@ _NEO4J_OTHER_FILE_BYTES = 4 * 1024
 # OCR の結果（2 世代ぶん）。画像 1 枚あたり、PDF 1MB あたり。
 _OCR_IMAGE_BYTES = 24 * 1024
 _OCR_PDF_BYTES_PER_MB = 120 * 1024
+# OCR の文字を後から索引へ足す分。実測ではなく、上の結果の 1 世代ぶんが全部文字だった場合の推定。
+# 断片は 1,000 字まで（`ocr_chunks.CHUNK_MAX_CHARS`）で、日本語 1 字 3 B と見る。断片ごとにベクトルを 1 本持つ。
+_OCR_CHUNK_TEXT_BYTES = 3 * 1000
+_OCR_IMAGE_CHUNKS = math.ceil(_OCR_IMAGE_BYTES / 2 / _OCR_CHUNK_TEXT_BYTES)
+_OCR_PDF_CHUNKS_PER_MB = _OCR_PDF_BYTES_PER_MB / 2 / _OCR_CHUNK_TEXT_BYTES
+_OCR_CHUNK_ES_BYTES = 6000
 
 # ログは圧縮用の一時領域と、次の点検までに増える分を見込む。
 _LOG_BASE_BYTES = 50 * 1024 * 1024
@@ -71,6 +73,7 @@ _LOG_PER_FILE_BYTES = 1024
 # LibreOffice の一時ファイル（プロファイル・出力）。旧形式があるときだけ。
 _TMP_BASE_BYTES = 64 * 1024 * 1024
 _TMP_LEGACY_BYTES = 128 * 1024 * 1024
+LEGACY_TMP_BASE_BYTES = _TMP_BASE_BYTES + _TMP_LEGACY_BYTES
 
 # アーカイブは中身が分からないため、展開後の大きさを 3 倍、その派生物を展開後の 2 倍と置く。
 _ARCHIVE_EXPAND = 3.0
@@ -78,32 +81,7 @@ _ARCHIVE_DERIVED_RATIO = 2.0
 _ARCHIVE_CHUNKS_PER_MB = 650.0
 _ARCHIVE_VEC_RATIO = 0.5
 
-# OOXML の中身を数える上限。XML 1 本・1 ファイルで読む量（展開後のバイト）を超えたら、読めた範囲の密度で全体へ外挿する。
-# 数える時間の合計を使い切ったら、残りのファイルは族の係数の式に戻す。
-_MEASURE_PART_BYTES = 8 * 1024 * 1024
-_MEASURE_FILE_BYTES = 32 * 1024 * 1024
-_MEASURE_READ_BYTES = 1024 * 1024
 _MEASURE_BUDGET_SEC = 120
-
-# 1 チャンクの本文の上限（字）。表の行（セルの並び）が _CHUNK_CHARS、段落・図形の文字列が _SPAN_CHARS を超えると複数のチャンクに分かれる。
-_CHUNK_CHARS = 1800
-_SPAN_CHARS = 1200
-# 表の 1 セルが rag.md に出るときの飾り（項目名・括弧）の目安（字）。
-_XLSX_CELL_DECOR_CHARS = 12
-
-# 数えた要素から派生物（md／rag／ir・assets 込み）のバイト数を出す係数。実際に変換した結果への当てはめを約 1 割安全側に丸めた固定値。
-# 字数あたりの値は日本語（UTF-8 で 1 字 3 バイト）の文書で当てはめたもので、英数字だけの文書では多めに見える。
-_XLSX_DERIVED_PER_CELL = 110
-_XLSX_DERIVED_PER_ROW = 340
-_XLSX_DERIVED_PER_CHAR = 8
-_DOCX_DERIVED_PER_PARA = 380
-_DOCX_DERIVED_PER_CELL = 60
-_DOCX_DERIVED_PER_ROW = 850
-_DOCX_DERIVED_PER_CHAR = 8
-_PPTX_DERIVED_PER_CHUNK = 620
-_PPTX_DERIVED_PER_ROW = 1000
-_PPTX_DERIVED_PER_CHAR = 8
-
 # 原本を歩く時間の上限（秒）。超えたら見積もりは失敗として扱い、取り込みは止めない。
 _WALK_DEADLINE_SEC = 600
 _STUCK_GRACE_SEC = 60
@@ -113,35 +91,10 @@ _FAILED_RETRY_SEC = 10
 _MAX_RUNNING = 2  # 同時に数える場所の上限（超えた依頼は数え始めずに「数え中」を返し、画面の次の問い合わせで始める）
 
 
-@dataclass(frozen=True)
-class Coef:
-    derived_ratio: float       # 原本 1 バイトあたりの派生物（md／rag／ir・assets 込み）
-    derived_file: int          # 原本 1 ファイルあたりの派生物の固定分
-    chunks_per_mb: float       # 原本 1MB あたりのチャンク数
-    chunks_file: float         # 原本 1 ファイルあたりのチャンク数
-    es_chunk_bytes: int        # チャンク 1 件の ES の本文（ベクトルを除く。ベクトルの無いチャンクも入る）
-    embedded: bool             # ベクトルを持つか
-    cache_ratio: float = 0.0   # 変換前処理のキャッシュ（旧形式の変換結果）
-    vec_ratio: float = 1.0     # チャンクのうちベクトルを持つ割合（表の行・同じ節の続きは束ねて 1 本）
-
-
-# 派生物の比は document.json を書かない分（実測で派生物の約 25%）を引いて安全側に丸めた値。
-# ベクトルの割合は束ねによる縮み（本文 2.2〜3 倍・表 4.6〜20 行/束）の小さい側。
-COEFS: dict[str, Coef] = {
-    "pdf": Coef(2.4, _DERIVED_FILE_BYTES, 1900, 4, 1000, True, vec_ratio=0.5),
-    "docx": Coef(1.2, _DERIVED_FILE_BYTES, 650, 4, 1000, True, vec_ratio=0.5),
-    "xlsx": Coef(2.8, _DERIVED_FILE_BYTES, 620, 4, 1000, True, vec_ratio=0.25),
-    "pptx": Coef(1.0, _DERIVED_FILE_BYTES, 720, 4, 1000, True, vec_ratio=0.5),
-    "legacy": Coef(0.8, _DERIVED_FILE_BYTES, 1900, 4, 1000, True, cache_ratio=0.5, vec_ratio=0.5),
-    "image": Coef(0.9, _DERIVED_FILE_BYTES, 0, 1, 1200, True),
-    "text": Coef(0.0, 0, 200, 1, 6000, False),
-    "source": Coef(0.0, 0, 0, 0, 0, False),
-    "other": Coef(0.0, 0, 0, 0, 0, False),
-}
-FAMILIES = tuple(COEFS) + ("archive",)
-
 _OOXML = {".docx": "docx", ".xlsx": "xlsx", ".pptx": "pptx"}
 _TEXT_EXT = frozenset({".txt", ".md", ".rst"}) | text_kind.DOCUMENT_EXT
+# 取り込みが軽量テキスト枠に回さず埋め込む本文。`corpus_docs._NONCODE_DOCTYPE` の拡張子と揃える（ずれるとベクトルの分を見落とす）。
+_DOCUMENT_EXT = frozenset({".txt", ".md", ".markdown"})
 
 # 画面に出す置き場の名前（専門用語を避ける）。
 PLACE_LABELS = {
@@ -157,332 +110,16 @@ PLACES = tuple(PLACE_LABELS)
 
 STATUS_ORDER = {"ok": 0, "unknown": 1, "tight": 2, "short": 3}
 
-
-# ---- OOXML の中身を数える ----
-# 設計: docs/design/operations.md「取り込み前のディスク容量の見積もり」
-
 _MEASURED_FAMILIES = ("docx", "xlsx", "pptx")
-
-
-class _MeasureTimeout(Exception):
-    """数える時間の上限を超えた。"""
-
-
-_XLSX_T_RE = re.compile(rb"<t(?: [^>]*)?>([^<]*)</t>")
-_XLSX_PHONETIC_RE = re.compile(rb"<rPh[ >].*?</rPh>", re.DOTALL)
-_DOCX_T_RE = re.compile(rb"<w:t(?: [^>]*)?>([^<]*)</w:t>")
-_DOCX_ROW_RE = re.compile(rb"<w:tr[ >]")
-_PPTX_T_RE = re.compile(rb"<a:t(?: [^>]*)?>([^<]*)</a:t>")
-_PPTX_ROW_RE = re.compile(rb"<a:tr[ >]")
-_PPTX_FRAME_RE = re.compile(rb"<p:graphicFrame[ >].*?</p:graphicFrame>", re.DOTALL)
-_XML_ENTITY_RE = re.compile(rb"&#?\w+;")
-
-
-def _text_chars(texts: list[bytes]) -> int:
-    """XML の文字列の字数（文字参照は 1 字。前後の空白は数えない）。"""
-    return len(_XML_ENTITY_RE.sub(b"x", b"".join(texts)).decode("utf-8", "ignore").strip())
-
-
-def _stream_parts(zf: zipfile.ZipFile, info: zipfile.ZipInfo, sep: bytes, step, *, cap: int,
-                  deadline: float) -> float:
-    """XML 1 本を先頭から `cap` バイトまで読み、`sep`（要素の終わり）で区切るたびに `step(区切り)` を呼ぶ。
-
-    戻り値は外挿の倍率（全体の大きさ ÷ 数えた範囲の大きさ。全体を読めたら 1.0）。本文はメモリに溜めず、区切り 1 つぶんだけ持つ。
-    """
-    read = consumed = 0
-    carry = b""
-    complete = False
-    with zf.open(info) as fh:
-        while read < cap:
-            if time.monotonic() > deadline:
-                raise _MeasureTimeout()
-            chunk = fh.read(min(_MEASURE_READ_BYTES, cap - read))
-            if not chunk:
-                complete = True
-                break
-            read += len(chunk)
-            parts = (carry + chunk).split(sep)
-            carry = parts.pop()
-            for seg in parts:
-                step(seg)
-                consumed += len(seg) + len(sep)
-    if complete or read >= info.file_size:
-        if carry:
-            step(carry)
-        return 1.0
-    if consumed <= 0:
-        raise ValueError("区切りが見つからない")
-    return info.file_size / consumed
-
-
-def _scan_parts(zf: zipfile.ZipFile, infos: list, sep: bytes, new_acc, step, deadline: float) -> dict:
-    """`infos` の XML を順に数える。XML ごとの倍率と、1 ファイルで読む合計の上限で読めなかった XML の分を掛けて合算する。
-
-    `_` で始まる項目は XML をまたがない作業用の値（倍率を掛けず合算もしない）。`_spent` は読んだバイト数（1 ファイルの上限を他の XML と分け合う）。
-    """
-    budget = _MEASURE_FILE_BYTES
-    total_size = scanned_size = 0
-    out = new_acc()
-    for info in infos:
-        total_size += info.file_size
-        if budget <= 0:
-            continue
-        cap = min(_MEASURE_PART_BYTES, budget)
-        acc = new_acc()
-        scale = _stream_parts(zf, info, sep, lambda seg, acc=acc: step(acc, seg), cap=cap, deadline=deadline)
-        budget -= min(info.file_size, cap)
-        scanned_size += info.file_size
-        for k, v in acc.items():
-            if not k.startswith("_"):
-                out[k] += v * scale
-    out["_spent"] = _MEASURE_FILE_BYTES - budget
-    if scanned_size and total_size > scanned_size:
-        rest = total_size / scanned_size
-        for k in out:
-            if not k.startswith("_"):
-                out[k] *= rest
-    return out
-
-
-def _scan_elements(zf: zipfile.ZipFile, groups: list, step, budget: int, deadline: float) -> tuple[dict, int, int]:
-    """本体以外の XML（`groups` は `(XML の一覧, 1 要素の終わり)` の並び）を、要素ごとに `step(acc, 区切り)` で数える。
-
-    戻り値は `(合算, 数えられなかった XML の ZIP 上の大きさ, 読んだバイト数)`。1 ファイルで読む合計の上限（`budget`）を使い切った後の XML と、
-    区切りが見つからず読めなかった XML は数えず、その大きさを返す（呼び出し側が族の係数の式で見積もる）。
-    """
-    out = {"chunks": 0.0, "paras": 0.0, "chars": 0.0}
-    uncounted = spent = 0
-    for infos, sep in groups:
-        for info in infos:
-            if budget <= 0:
-                uncounted += info.compress_size
-                continue
-            cap = min(_MEASURE_PART_BYTES, budget)
-            acc = dict.fromkeys(out, 0.0)
-            used = min(info.file_size, cap)
-            budget -= used
-            spent += used
-            try:
-                scale = _stream_parts(zf, info, sep, lambda seg, acc=acc: step(acc, seg), cap=cap, deadline=deadline)
-            except ValueError:
-                uncounted += info.compress_size
-                continue
-            for k, v in acc.items():
-                out[k] += v * scale
-    return out, uncounted, spent
-
-
-def _unique_media(zf: zipfile.ZipFile) -> tuple[int, int]:
-    """埋め込み画像の（個数, バイト数）。同じ中身（CRC と大きさが同じ）は 1 つと数える（派生物の assets は中身で重複を除く）。"""
-    seen: dict = {}
-    for info in zf.infolist():
-        if "/media/" in info.filename and not info.is_dir():
-            seen.setdefault((info.CRC, info.file_size), info.file_size)
-    return len(seen), sum(seen.values())
-
-
-def _xlsx_step(acc: dict, seg: bytes) -> None:
-    n = seg.count(b"</c>")
-    if not n:
-        return
-    acc["rows"] += 1
-    acc["cells"] += n
-    acc["strs"] += seg.count(b' t="s"')
-    if b"<is>" in seg:
-        acc["inline"] += _text_chars(_XLSX_T_RE.findall(seg))
-
-
-def _scan_xlsx(zf: zipfile.ZipFile, deadline: float) -> dict:
-    sheets = [i for i in zf.infolist() if i.filename.startswith("xl/worksheets/") and i.filename.lower().endswith(".xml")]
-    if not sheets:
-        raise ValueError("シートが無い")
-    acc = _scan_parts(zf, sheets, b"</row>", lambda: {"rows": 0.0, "cells": 0.0, "strs": 0.0, "inline": 0.0},
-                      _xlsx_step, deadline)
-    # 文字列セルの字数は、共有文字列表の 1 件あたりの平均字数 × 参照するセル数で見る（ふりがなは描画されないので除く）。
-    avg = 0.0
-    try:
-        shared = zf.getinfo("xl/sharedStrings.xml")
-    except KeyError:
-        shared = None
-    if shared is not None and shared.file_size:
-        tally = [0, 0]
-
-        def _si(seg: bytes) -> None:
-            tally[0] += 1
-            tally[1] += _text_chars(_XLSX_T_RE.findall(_XLSX_PHONETIC_RE.sub(b"", seg)))
-        _stream_parts(zf, shared, b"</si>", _si, cap=_MEASURE_PART_BYTES, deadline=deadline)
-        avg = tally[1] / tally[0] if tally[0] else 0.0
-    media_n, media_bytes = _unique_media(zf)
-    return {"rows": acc["rows"], "cells": acc["cells"], "text": acc["strs"] * avg + acc["inline"],
-            "media_n": media_n, "media_bytes": media_bytes}
-
-
-def _docx_step(acc: dict, seg: bytes) -> None:
-    acc["_depth"] = max(0, acc["_depth"] + seg.count(b"<w:tbl>") - seg.count(b"</w:tbl>"))
-    acc["trows"] += len(_DOCX_ROW_RE.findall(seg))
-    chars = _text_chars(_DOCX_T_RE.findall(seg))
-    if chars:
-        acc["chars"] += chars
-        if acc["_depth"]:
-            acc["tcells"] += 1
-        else:
-            acc["paras"] += 1
-            acc["chunks"] += math.ceil(chars / _SPAN_CHARS)
-
-
-def _docx_element_step(acc: dict, seg: bytes) -> None:
-    """ヘッダー・フッター（パートごと）、脚注・文末脚注・コメント（1 件ごと）は、段落をつないだ 1 要素として数える。"""
-    chars = _text_chars(_DOCX_T_RE.findall(seg))
-    if chars:
-        acc["paras"] += 1
-        acc["chars"] += chars
-        acc["chunks"] += math.ceil(chars / _SPAN_CHARS)
-
-
-def _docx_extra_parts(zf: zipfile.ZipFile) -> list:
-    """取り込みが本文のほかに読む部品（`ingest/ooxml/word.py` の `header_footer_names`・`footnotes`・`endnotes`・`comments`）。"""
-    headers, footers = ooxml_word.header_footer_names(zf)
-    names = set(zf.namelist())
-
-    def infos(parts: list) -> list:
-        return [zf.getinfo(n) for n in parts if n in names]
-    return [(infos(headers), b"</w:hdr>"), (infos(footers), b"</w:ftr>"),
-            (infos(["word/footnotes.xml"]), b"</w:footnote>"), (infos(["word/endnotes.xml"]), b"</w:endnote>"),
-            (infos(["word/comments.xml"]), b"</w:comment>")]
-
-
-def _scan_docx(zf: zipfile.ZipFile, deadline: float) -> dict:
-    acc = _scan_parts(zf, [zf.getinfo("word/document.xml")], b"</w:p>", lambda: {
-        "paras": 0.0, "chunks": 0.0, "tcells": 0.0, "trows": 0.0, "chars": 0.0, "_depth": 0}, _docx_step, deadline)
-    extra, uncounted, _ = _scan_elements(zf, _docx_extra_parts(zf), _docx_element_step,
-                                         _MEASURE_FILE_BYTES - acc["_spent"], deadline)
-    media_n, media_bytes = _unique_media(zf)
-    return {"paras": acc["paras"] + extra["paras"], "chunks": acc["chunks"] + extra["chunks"],
-            "tcells": acc["tcells"], "trows": acc["trows"], "text": acc["chars"] + extra["chars"],
-            "uncounted_bytes": uncounted, "media_n": media_n, "media_bytes": media_bytes}
-
-
-def _pptx_step(acc: dict, seg: bytes) -> None:
-    texts = _PPTX_T_RE.findall(seg)
-    if not texts:
-        return
-    acc["chars"] += _text_chars(texts)
-    if b"<a:tr" in seg:
-        acc["trows"] += len(_PPTX_ROW_RE.findall(seg))
-        texts = _PPTX_T_RE.findall(_PPTX_FRAME_RE.sub(b"", seg))
-    chars = _text_chars(texts) if texts else 0
-    if chars:
-        acc["chunks"] += math.ceil(chars / _SPAN_CHARS)
-
-
-def _scan_pptx_frames(zf: zipfile.ZipFile, infos: list, deadline: float, budget: int) -> tuple[float, int, int]:
-    """スライドの雛形（レイアウト・マスター・ノートマスター）に出る文字列のチャンク数。XML ごとに、同じ段落の文字列は 1 つと数える。
-
-    1 ファイルで読む合計の上限（`budget`）で読めなかった XML は、読めた XML の平均で見る。1 本も読めなかったときは数えられなかった XML の ZIP 上の大きさを返す。
-    戻り値は `(チャンク数, 数えられなかった大きさ, 読んだバイト数)`。
-    """
-    spent = 0
-    total = 0.0
-    done = 0
-    for info in infos:
-        if budget <= 0:
-            break
-        seen: set = set()
-
-        def paragraph(seg: bytes, seen=seen) -> None:
-            text = b"".join(_PPTX_T_RE.findall(seg)).strip()
-            if text:
-                seen.add(text)
-        scale = _stream_parts(zf, info, b"</a:p>", paragraph, cap=min(_MEASURE_PART_BYTES, budget), deadline=deadline)
-        used = min(info.file_size, _MEASURE_PART_BYTES)
-        budget -= used
-        spent += used
-        total += len(seen) * scale
-        done += 1
-    if not done:
-        return 0.0, sum(i.compress_size for i in infos), spent
-    return total * len(infos) / done, 0, spent
-
-
-def _pptx_note_step(acc: dict, seg: bytes) -> None:
-    """発表者ノートは、スライド 1 枚のノート全体を 1 要素として数える。"""
-    chars = _text_chars(_PPTX_T_RE.findall(seg))
-    if chars:
-        acc["chars"] += chars
-        acc["chunks"] += math.ceil(chars / _SPAN_CHARS)
-
-
-def _scan_pptx(zf: zipfile.ZipFile, deadline: float) -> dict:
-    names = zf.namelist()
-    slides = [zf.getinfo(n) for n in names if n.startswith("ppt/slides/") and n.endswith(".xml") and n.count("/") == 2]
-    frames = [zf.getinfo(n) for n in names if n.endswith(".xml") and n.count("/") == 2 and
-              n.startswith(("ppt/slideLayouts/", "ppt/slideMasters/", "ppt/notesMasters/"))]
-    notes = [zf.getinfo(n) for n in names if n.startswith("ppt/notesSlides/") and n.endswith(".xml") and n.count("/") == 2]
-    if not slides:
-        raise ValueError("スライドが無い")
-    on_slides = _scan_parts(zf, slides, b"</p:sp>", lambda: {"chunks": 0.0, "trows": 0.0, "chars": 0.0},
-                            _pptx_step, deadline)
-    budget = _MEASURE_FILE_BYTES - on_slides["_spent"]
-    frame_chunks, frames_uncounted, spent = _scan_pptx_frames(zf, frames, deadline, budget)
-    on_notes, notes_uncounted, _ = _scan_elements(zf, [(notes, b"</p:notes>")], _pptx_note_step, budget - spent, deadline)
-    media_n, media_bytes = _unique_media(zf)
-    return {"chunks": on_slides["chunks"] + on_notes["chunks"], "frame_chunks": frame_chunks,
-            "trows": on_slides["trows"], "text": on_slides["chars"] + on_notes["chars"],
-            "uncounted_bytes": frames_uncounted + notes_uncounted, "media_n": media_n, "media_bytes": media_bytes}
-
-
-def _estimate_xlsx(f: dict) -> tuple[float, float]:
-    rows, cells, text = f["rows"], f["cells"], f["text"]
-    splits = max(1, math.ceil((cells * _XLSX_CELL_DECOR_CHARS + text) / rows / _CHUNK_CHARS)) if rows else 1
-    derived = (cells * _XLSX_DERIVED_PER_CELL + rows * _XLSX_DERIVED_PER_ROW + text * _XLSX_DERIVED_PER_CHAR
-               + f["media_bytes"])
-    return derived, rows * splits + f["media_n"]
-
-
-def _uncounted(family: str, f: dict) -> tuple[float, float]:
-    """数えられなかった XML の分を、族の係数の式（ZIP 上の大きさあたり）で見積もった `(派生物のバイト数, チャンク数)`。"""
-    c = COEFS[family]
-    size = f.get("uncounted_bytes", 0)
-    return size * c.derived_ratio, size / MB * c.chunks_per_mb
-
-
-def _estimate_docx(f: dict) -> tuple[float, float]:
-    derived = (f["paras"] * _DOCX_DERIVED_PER_PARA + f["tcells"] * _DOCX_DERIVED_PER_CELL
-               + f["trows"] * _DOCX_DERIVED_PER_ROW + f["text"] * _DOCX_DERIVED_PER_CHAR + f["media_bytes"])
-    rest_derived, rest_chunks = _uncounted("docx", f)
-    return derived + rest_derived, f["chunks"] + f["trows"] + f["media_n"] + rest_chunks
-
-
-def _estimate_pptx(f: dict) -> tuple[float, float]:
-    chunks = f["chunks"] + f["frame_chunks"]
-    derived = (chunks * _PPTX_DERIVED_PER_CHUNK + f["trows"] * _PPTX_DERIVED_PER_ROW
-               + f["text"] * _PPTX_DERIVED_PER_CHAR + f["media_bytes"])
-    rest_derived, rest_chunks = _uncounted("pptx", f)
-    return derived + rest_derived, chunks + f["trows"] + f["media_n"] + rest_chunks
-
-
-_SCANNERS = {"xlsx": (_scan_xlsx, _estimate_xlsx), "docx": (_scan_docx, _estimate_docx),
-             "pptx": (_scan_pptx, _estimate_pptx)}
-
-
-def measure_ooxml(path, family: str, *, deadline: float) -> tuple[float, float] | None:
-    """docx／xlsx／pptx の ZIP の中の XML を軽く数えて、`(派生物のバイト数, チャンク数)` を見積もる。
-
-    数えるのは要素の数と文字数だけで、本文は外へ出さない。読む量・時間には上限があり（標本から外挿）、
-    開けない・壊れている・上限を超えたファイルは None（呼び出し側が族の係数の式に戻す）。例外は送出しない。
-    """
-    scan, estimate = _SCANNERS[family]
-    try:
-        with zipfile.ZipFile(path) as zf:
-            return estimate(scan(zf, deadline))
-    except _MeasureTimeout:
-        return None
-    except Exception:
-        _log.debug("disk_estimate: 中身を数えられませんでした（係数の式で見積もります）", exc_info=True)
-        return None
-
-
 # ---- 原本を数える ----
+
+class MeasuredSources(dict):
+    """中身を数えた結果 `{相対パス: (派生物のバイト数, チャンク数)}`。`media` は埋め込み画像の数（数えられた資料だけ）。"""
+
+    def __init__(self, measured=(), media: dict | None = None):
+        super().__init__(measured)
+        self.media = dict(media or {})
+
 
 def _new_counts() -> dict:
     # measured: 中身を数えられたファイルの [件数, 原本の大きさ, 派生物のバイト数, チャンク数]（族ごと）。
@@ -510,12 +147,23 @@ def family_of(rel: str, source_ext: frozenset, text_ext: frozenset) -> str:
         return "image"
     if ext in source_ext:
         return "source"
+    if ext in _DOCUMENT_EXT:
+        return "document"
     if ext in text_ext:
         return "text"
     return "other"
 
 
-def _add(counts: dict, family: str, size: int, measured: tuple[float, float] | None = None) -> None:
+def _add(counts: dict, family: str, size: int, measured: tuple[float, float] | None = None,
+         *, registration_rel: str | None = None, media: int | None = None) -> None:
+    if family in _MEASURED_FAMILIES and media is not None:
+        counts["ocr_media"] = counts.get("ocr_media", 0) + media
+    elif family in _MEASURED_FAMILIES or family in ("legacy", "archive"):
+        counts["ocr_unknown"] = counts.get("ocr_unknown", 0) + 1
+    if registration_rel and family in {"docx", "xlsx", "pptx", "pdf", "legacy", "image"}:
+        # 原本ごとの枠と md・rag・ir の下で、親階層をそれぞれ作り直す。
+        key = "image_dirs" if family == "image" else "conversion_dirs"
+        counts[key] = counts.get(key, 0) + 4 + 3 * registration_rel.count("/")
     c = counts["families"][family]
     c[0] += 1
     c[1] += size
@@ -527,6 +175,7 @@ def _add(counts: dict, family: str, size: int, measured: tuple[float, float] | N
         m[1] += size
         m[2] += measured[0]
         m[3] += measured[1]
+        add_xlsx_vectors(counts, measured)
 
 
 def count_sources(root, *, manifest: dict | None = None, deadline: float | None = None,
@@ -557,13 +206,14 @@ def count_sources(root, *, manifest: dict | None = None, deadline: float | None 
             prev = manifest.get(rel)
             known += prev is not None
             changed = prev is None or list(prev) != [st.st_mtime_ns, st.st_ctime_ns, st.st_size]
-        est = None
+        est = media = None
         # 更新で変わっていないファイルは数えない（足すのは追加・変更ぶんだけ。ES は今の実測と比べる）。
         if fam in _MEASURED_FAMILIES and (manifest is None or changed) and time.monotonic() < measure_until:
             est = measure_ooxml(rp, fam, deadline=measure_until)
-        _add(total, fam, st.st_size, est)
+            media = count_ooxml_media(rp)
+        _add(total, fam, st.st_size, est, registration_rel=rel if not manifest else None, media=media)
         if changed:
-            _add(delta, fam, st.st_size, est)
+            _add(delta, fam, st.st_size, est, registration_rel=rel if not manifest else None, media=media)
         n += 1
         if progress is not None and n % 500 == 0:
             progress(n)
@@ -576,69 +226,113 @@ def count_sources(root, *, manifest: dict | None = None, deadline: float | None 
 
 # ---- 必要量の計算 ----
 
-def _embed_dim(world_id: str | None = None) -> tuple[int, bool]:
-    """`(埋め込みの次元, 次元が分かっているか)`。無効なら `(0, True)`。
-    設定を読めない・設定済みの Ollama で次元を測れないときは、索引のメタの保存値、無ければ最大側で見て「分かっていない」を返す（0 にしない）。
-    """
-    if os.environ.get("SHERPA_DISABLE_EMBED"):
-        return 0, True
-    try:
-        from . import embed_infinity, embeddings
-        cfg = embeddings.cfg() if world_id or not embed_infinity.assignment(store.get_system_settings()) else {"dim": None}
-    except Exception:
-        return _DEFAULT_EMBED_DIM, False
-    if not cfg:
-        return 0, True
-    if cfg.get("dim") is not None:
-        return int(cfg["dim"]), True
-    try:
-        meta = (indices._index_meta(world_id) or {}) if world_id else {}
-    except Exception:
-        meta = {}
-    same_model = meta.get("embed_provider") == cfg.get("provider") and meta.get("embed_model") == cfg.get("model")
-    stored = meta.get("dim") if same_model else None
-    if isinstance(stored, int) and not isinstance(stored, bool) and stored > 0:
-        return stored, True
-    return embeddings.EMBED_DIM_MAX, False  # 必要量を少なく見積もらない
+class CacheFittedNeeds(dict):
+    """`embed` を、残っている旧形式のキャッシュの 1 行の大きさに直し終えた必要量。`registration_cache_needs` で重ねて直さない。"""
 
 
-def _family_needs(counts: dict, dim: int) -> dict:
-    """種類別の件数・大きさから、置き場ごとの必要量（バイト）を出す。`es` は取り込みが終わって詰めた後の大きさ。"""
+def no_saved_vectors(wid: str) -> bool:
+    """保存済みのベクトルが 1 件も無いと確かめられたか。次元の確認だけで作られた DB は「無い」、読めない DB は「あるかもしれない」と見る。"""
+    try:
+        return not embed_cache._has_vectors(wid)
+    except OSError:
+        _log.warning("disk_estimate: 保存済みの埋め込みの有無を確認できません: world=%s", wid, exc_info=True)
+        return False
+
+
+def registration_cache_needs(needs: dict, world: str | None, dim: int) -> dict:
+    """新規作成または再開時に書き込むキャッシュの形式とページの大きさに合わせる。SQLite 接続でファイルを作らない。"""
+    if not dim or not needs.get("embed") or isinstance(needs, CacheFittedNeeds):
+        return needs
+
+    old = _cache_row_bytes(dim)
+    # 旧形式が残っていれば、中身を照合できなくてもその形式で追記する。
+    new = _cache_row_bytes(dim, embed_cache.I8_PAGE_SIZE) if world is None else _append_row_bytes(world, dim)
+    if new == old:
+        return needs
+    return {**needs, "embed": (needs["embed"] * new + old - 1) // old}
+
+
+def append_needs(world: str, body_bytes: int, chunks: int, dim: int) -> dict:
+    """公開中の索引へ断片を足すときの、書き込み中の最大の増分。`dim=0` はベクトルを持たない索引。"""
+    es = (body_bytes + chunks * dim * _ES_VECTOR_BYTES_PER_DIM) * _ES_PEAK_FACTOR
+    # SQLite は確定するまで、書いたページと同量の一時ファイルを DB の隣に持ちうる。
+    embed = 2 * chunks * _append_row_bytes(world, dim) if dim else 0
+    return {"es": math.ceil(es), "embed": embed}
+
+
+def _append_row_bytes(world: str, dim: int) -> int:
+    try:
+        kind = embed_cache._embed_cache_kind(embed_cache._embed_cache_db_path(world))
+    except Exception:
+        _log.debug("disk_estimate: 埋め込みキャッシュの形式を確認できません", exc_info=True)
+        kind = None
+    if kind == "i8":
+        return _cache_row_bytes(dim, embed_cache.I8_PAGE_SIZE if _uses_large_cache_pages(world) else 4096)
+    if kind == "f32":
+        return _f32_row_bytes(dim)
+    # 旧形式の JSON と確認できない形式は、小数の表記の最大（24 字と区切り）で見る。
+    return dim * 26 + _EMBED_CACHE_ROW_BYTES
+
+
+def _ocr_additions(counts: dict, dim: int) -> dict:
+    """文字読み取りの結果と、その文字を後から索引へ足す分の推定。画像の数が分からない資料は含まない（`ocr_unknown_files`）。"""
+    images = counts["families"].get("image", (0, 0))[0] + counts.get("ocr_media", 0)
+    pdf_mb = counts["families"].get("pdf", (0, 0))[1] / MB
+    chunks = images * _OCR_IMAGE_CHUNKS + pdf_mb * _OCR_PDF_CHUNKS_PER_MB
+    return {"ocr": images * _OCR_IMAGE_BYTES + pdf_mb * _OCR_PDF_BYTES_PER_MB,
+            "es": chunks * (_OCR_CHUNK_ES_BYTES + _ES_VECTOR_BYTES_PER_DIM * dim),
+            "embed": chunks * _cache_row_bytes(dim) if dim else 0.0}
+
+
+def ocr_unknown_files(counts: dict) -> int:
+    """画像の数が分からず、文字読み取りで増える分を見積もりに入れられなかった資料の数。"""
+    unknown = counts.get("ocr_unknown", 0)
+    return unknown if unknown and ocr_routes.ocr_enabled() else 0
+
+
+def _family_needs(counts: dict, dim: int, max_rows: int | None = None) -> dict:
+    """種類別の件数・大きさから、置き場ごとの必要量（バイト）を出す。`es` は取り込みが終わって詰めた後の大きさ。`max_rows` は表を 1 本のベクトルにまとめる行数。"""
     need = {"derived": 0.0, "embed": 0.0, "es": 0.0, "neo4j": 0.0, "ocr": 0.0}
     files = 0
+    copies = 0.0
     for fam, (n, size) in counts["families"].items():
         if not n:
             continue
         files += n
-        mb = size / MB
         if fam == "archive":
             expanded = size * _ARCHIVE_EXPAND
             need["derived"] += expanded + expanded * _ARCHIVE_DERIVED_RATIO + n * _DERIVED_FILE_BYTES
+            copies += expanded * _ARCHIVE_DERIVED_RATIO + n * _DERIVED_FILE_BYTES
             chunks = expanded / MB * _ARCHIVE_CHUNKS_PER_MB + 4 * n
             vecs = chunks * _ARCHIVE_VEC_RATIO
             need["es"] += chunks * 1000 + vecs * _ES_VECTOR_BYTES_PER_DIM * dim
-            need["embed"] += vecs * (_EMBED_CACHE_BYTES_PER_DIM * dim + _EMBED_CACHE_ROW_BYTES) if dim else 0
+            need["embed"] += vecs * _cache_row_bytes(dim) if dim else 0
             need["neo4j"] += n * _NEO4J_OTHER_FILE_BYTES
             continue
         c = COEFS[fam]
         # 中身を数えられたファイルは数えた値、残りは族の係数の式で見る。
         m_n, m_size, m_derived, m_chunks = counts.get("measured", {}).get(fam, (0, 0, 0.0, 0.0))
         rest_n, rest_size = n - m_n, size - m_size
-        need["derived"] += (c.derived_ratio * rest_size + c.derived_file * n + c.cache_ratio * size + m_derived)
+        converted = c.derived_ratio * rest_size + c.derived_file * n + m_derived
+        copies += converted
+        need["derived"] += converted + c.cache_ratio * size
         chunks = c.chunks_per_mb * rest_size / MB + c.chunks_file * rest_n + m_chunks
-        vecs = chunks * c.vec_ratio if c.embedded else 0
+        vecs = xlsx_vectors(counts, chunks, max_rows) if fam == "xlsx" else chunks * c.vec_ratio if c.embedded else 0
         need["es"] += chunks * c.es_chunk_bytes + vecs * _ES_VECTOR_BYTES_PER_DIM * dim
         if vecs and dim:
-            need["embed"] += vecs * (_EMBED_CACHE_BYTES_PER_DIM * dim + _EMBED_CACHE_ROW_BYTES)
+            need["embed"] += vecs * _cache_row_bytes(dim)
         need["neo4j"] += n * (_NEO4J_SOURCE_FILE_BYTES if fam == "source" else _NEO4J_OTHER_FILE_BYTES)
-        if fam == "image":
-            need["ocr"] += n * _OCR_IMAGE_BYTES
-        elif fam == "pdf":
-            need["ocr"] += mb * _OCR_PDF_BYTES_PER_MB
     need["derived"] += files * _DERIVED_ALL_FILE_BYTES
-    need["derived"] *= 1 + _CONV_CACHE_OVERHEAD
-    if not ocr_routes.ocr_enabled():
-        need["ocr"] = 0.0
+    dirs = counts.get("conversion_dirs", 0)
+    if counts.get("image_dirs") and ocr_routes.ocr_enabled():
+        dirs += counts["image_dirs"]
+    # メタ情報の概算とディレクトリの見積もりが重なるため、大きい方を使う。
+    need["derived"] = max(need["derived"] * (1 + _CONV_CACHE_OVERHEAD), need["derived"] + 4096 * dirs)
+    # 書庫の展開先、旧形式の前処理、検索用の共通分は複製しない。
+    need["cache_copy"] = copies
+    if ocr_routes.ocr_enabled():
+        for place, size in _ocr_additions(counts, dim).items():
+            need[place] += size
     return need
 
 
@@ -647,9 +341,42 @@ def _logs_need(files: int, split_bytes: int) -> float:
 
 
 def _tmp_need(counts: dict) -> float:
-    if counts["families"]["legacy"][0]:
-        return float(_TMP_BASE_BYTES + _TMP_LEGACY_BYTES + 2 * counts["legacy_max"])
-    return float(_TMP_BASE_BYTES)
+    files, total = counts["families"]["legacy"]
+    if not files:
+        return float(_TMP_BASE_BYTES)
+    largest = counts["legacy_max"]
+    live = largest
+    if files > 1:
+        from .ingest import mem_guard
+        from .ingest.arms import legacy_prefetch
+
+        # 先変換は先頭の 1 件だけ容量上限を超えても取り、通常変換の 1 件と並行する。
+        workers = legacy_prefetch.worker_count()
+        if workers:
+            batch = min(legacy_prefetch.batch_size() * largest, max(mem_guard.soffice_batch_bytes(), largest))
+            live = min(total, largest + workers * batch)
+    # 同時に置く入力コピーと同量の出力を見込む。変換後の大きさに上限はない。
+    return float(LEGACY_TMP_BASE_BYTES + 2 * live)
+
+
+def manifest_needs(items: dict, dim: int, *, linked: bool = True, initial: bool = False,
+                   measured: dict | None = None, max_rows: int | None = None) -> dict:
+    """公開先の構築では、原本を再走査せず確認済み明細から全件分を見積もる。"""
+    if max_rows is None and dim:   # 選択中の公開先を作ったときの行数
+        max_rows = embed_config.effective_embed_table_max_rows((table_rows.binding.current() or {}).get("settings"))
+    counts = _new_counts()
+    source_ext, text_ext = _family_sets()
+    media = getattr(measured, "media", {})
+    for name, values in items.items():
+        _add(counts, family_of(name, source_ext, text_ext), values[2],
+             measured=measured.get(name) if measured else None, registration_rel=name if initial else None,
+             media=media.get(name))
+    return compute_needs(counts, None, mode="register", dim=dim, linked=linked, max_rows=max_rows)
+
+
+def local_es_filesystem() -> Fs | None:
+    mount, _ = _docker_mountpoints(es_only=True)
+    return _fs_of_exact(mount) if mount else None
 
 
 def _file_total(counts: dict) -> int:
@@ -657,7 +384,8 @@ def _file_total(counts: dict) -> int:
 
 
 def compute_needs(total: dict, delta: dict | None, *, mode: str, dim: int, linked: bool = True,
-                  es_actual: int | None = None, split_bytes: int = _LOG_BASE_BYTES, settled: bool = False) -> dict:
+                  es_actual: int | None = None, split_bytes: int = _LOG_BASE_BYTES, settled: bool = False,
+                  rebuild_es: bool = False, max_rows: int | None = None) -> dict:
     """置き場ごとの必要量（バイト）。ES は取り込み中の最大（一時的な写しで膨らむ）。`settled=True` なら取り込みが終わって詰めた後。
 
     登録（初回）: 全原本ぶんを 1 組（作りかけを公開へ改名するだけで 2 組にはならない）。
@@ -668,22 +396,27 @@ def compute_needs(total: dict, delta: dict | None, *, mode: str, dim: int, linke
     """
     peak = 1.0 if settled else _ES_PEAK_FACTOR
     if mode == "register" or delta is None:
-        need = _family_needs(total, dim)
+        need = _family_needs(total, dim, max_rows)
+        copies = need.pop("cache_copy")
+        if not linked:
+            need["derived"] += copies
         need["es"] *= peak
         need["neo4j"] += _NEO4J_FIXED_INITIAL
         need["logs"] = _logs_need(_file_total(total), split_bytes)
         need["tmp"] = _tmp_need(total)
         return {k: int(math.ceil(v)) for k, v in need.items()}
     changed = _file_total(delta) + int(delta.get("removed") or 0)
-    full = _family_needs(total, dim)
-    part = _family_needs(delta, dim)
+    full = _family_needs(total, dim, max_rows)
+    part = _family_needs(delta, dim, max_rows)
     need = {
-        "derived": part["derived"] if linked else full["derived"],
-        "embed": part["embed"],
-        "es": max(full["es"], float(es_actual or 0)) * peak if changed else 0.0,
+        # 未変更分のキャッシュは使用済み。公開用の全件と新しく保存する分だけを足す。
+        "derived": part["derived"] if linked else full["derived"] + part["cache_copy"],
+        # 見積もり時はキャッシュを全件照合しないため、再索引では全件不足の場合を見込む。
+        "embed": full["embed"] if rebuild_es else part["embed"],
+        "es": max(full["es"], float(es_actual or 0)) * peak if changed or rebuild_es else 0.0,
         "neo4j": full["neo4j"] + _NEO4J_FIXED_UPDATE if changed else 0.0,
         "ocr": part["ocr"],
-        "logs": _logs_need(changed, split_bytes) if changed else 0.0,
+        "logs": _logs_need(_file_total(total) if rebuild_es else changed, split_bytes) if changed or rebuild_es else 0.0,
         "tmp": _tmp_need(delta) if changed else 0.0,
     }
     return {k: int(math.ceil(v)) for k, v in need.items()}
@@ -728,15 +461,43 @@ def _compose_project() -> str:
     return os.environ.get("COMPOSE_PROJECT_NAME") or "sherpa-mvp"
 
 
-def _docker_mountpoint(volume: str) -> str | None:
-    """Docker の名前付きボリュームの置き場所（ホストから見たパス）。読めなければ None。"""
+def _docker_mountpoints(*, es_only=False) -> tuple[str | None, str | None]:
+    """同じローカルデーモンで公開ポートとボリュームを確認し、照会全体で期限を共有する。"""
+    if os.environ.get("DOCKER_HOST") or os.environ.get("DOCKER_CONTEXT"):
+        return None, None
+    docker = ["docker", "--context", "default"]
+    project = _compose_project()
+    es, neo = f"{project}_es", f"{project}_neo4j"
+    volumes = [] if es_only else [neo]
+    deadline = time.monotonic() + 5
     try:
-        r = subprocess.run(["docker", "volume", "inspect", "--format", "{{.Mountpoint}}", volume],
-                           capture_output=True, text=True, timeout=5)
+        if not os.environ.get("ES_URL"):
+            port = os.environ.get("SHERPA_ES_PORT") or "9200"
+            ports = subprocess.run(
+                [*docker, "ps", "--filter", f"volume={es}",
+                 "--filter", f"label=com.docker.compose.project={project}",
+                 "--filter", "label=com.docker.compose.service=elasticsearch", "--format", "{{.Ports}}"],
+                capture_output=True, text=True, timeout=5, check=False)
+            if not ports.returncode and f"127.0.0.1:{port}->9200/tcp" in ports.stdout.strip().split(", "):
+                volumes.append(es)
+        remaining = deadline - time.monotonic()
+        if not volumes or remaining <= 0:
+            return None, None
+        fmt = "{{.Name}}\t{{.Mountpoint}}"
+        if not es_only:
+            fmt = '{{if and (eq .Driver "local") (not .Options)}}' + fmt + "{{end}}"
+        result = subprocess.run([*docker, "volume", "inspect", "--format", fmt, *volumes],
+                                capture_output=True, text=True, timeout=remaining, check=False)
+        if result.returncode:
+            return None, None
     except (OSError, subprocess.SubprocessError):
-        return None
-    out = (r.stdout or "").strip()
-    return out if r.returncode == 0 and out else None
+        return None, None
+    mounts = {}
+    for line in result.stdout.splitlines():
+        name, _, path = line.partition("\t")
+        if name in volumes and path.startswith("/"):
+            mounts[name] = path
+    return mounts.get(es), mounts.get(neo)
 
 
 def _fs_of_exact(path: str) -> Fs | None:
@@ -750,17 +511,18 @@ def _fs_of_exact(path: str) -> Fs | None:
 
 def docker_filesystems() -> tuple[Fs, Fs]:
     """`(ES, Neo4j)` が乗るファイルシステム。読めない・分からないときは理由つきの未確認にする（推測で足りるとしない）。"""
-    proj = _compose_project()
-    es_mp = _docker_mountpoint(f"{proj}_es")
-    neo_mp = _docker_mountpoint(f"{proj}_neo4j")
+    es_mp, neo_mp = _docker_mountpoints()
     es_fs = _fs_of_exact(es_mp) if es_mp else None
     if es_fs is None:
         st = indices.fs_stats()
         es_fs = Fs(("es",), st["free"], st["total"]) if st else Fs(None, reason="全文検索の仕組みに問い合わせられません")
     neo_fs = _fs_of_exact(neo_mp) if neo_mp else None
     if neo_fs is None:
-        # 2 つのボリュームが Docker の同じ保存先（…/volumes/<名前>/_data）にあれば、同じファイルシステムに乗る。
-        if neo_mp and es_mp and Path(neo_mp).parent.parent == Path(es_mp).parent.parent and es_fs.key:
+        # 双方ともホストから読めず、オプションなしの local ボリュームが標準配置のときだけ共有と見積もる。
+        project = _compose_project()
+        if (es_fs.key == ("es",) and neo_mp and es_mp
+                and Path(es_mp).parts[-3:] == ("volumes", f"{project}_es", "_data")
+                and Path(neo_mp) == Path(es_mp).parent.parent / f"{project}_neo4j" / "_data"):
             neo_fs = Fs(es_fs.key, es_fs.free, es_fs.total)
         else:
             neo_fs = Fs(None, reason="データの保管場所を読めません")
@@ -779,6 +541,24 @@ def place_filesystems(world_id: str) -> dict[str, Fs]:
         "es": es_fs,
         "neo4j": neo_fs,
     }
+
+
+def initial_cache_linked() -> bool:
+    """初回の md・rag・ir と変換キャッシュは派生領域の兄弟。原本には触れない。"""
+    root = worlds.derived_dir("_new").parent
+    if not root.is_dir():
+        return False
+    try:
+        with tempfile.TemporaryDirectory(dir=root, prefix=".link-check-") as tmp:
+            src = Path(tmp) / "src"
+            dst = Path(tmp) / "dst"
+            src.touch(exist_ok=False)
+            os.link(src, dst)
+            return src.samefile(dst)
+    except OSError:
+        # 共有を確認できない場合も容量の見積もりを続け、複製の分を含める。
+        _log.debug("変換キャッシュのハードリンクを確認できません", exc_info=True)
+        return False
 
 
 def conv_cache_linked(world_id: str, sample: int = 20) -> bool:
@@ -802,11 +582,14 @@ def conv_cache_linked(world_id: str, sample: int = 20) -> bool:
 
 # ---- 判定 ----
 
-def fmt_bytes(n: int) -> str:
-    """画面用の大きさ。必要量は切り上げ側に寄せて見せる。"""
+def fmt_bytes(n: int, *, short: bool = False) -> str:
+    """必要量は切り上げ、不足時の空きは端数があれば上限未満と示す。"""
     if n >= GIB:
-        return f"{math.ceil(n / GIB * 10) / 10:g}GB"
-    return f"{max(1, math.ceil(n / (1024 * 1024)))}MB"
+        whole, tenth = divmod((n * 10 + GIB - 1) // GIB, 10)
+        value = f"{whole}.{tenth}" if tenth else str(whole)
+        return f"{value}GiB" + ("未満" if short and n * 10 % GIB else "")
+    mib = 1024 ** 2
+    return f"{(n + mib - 1) // mib}MiB" + ("未満" if short and n % mib else "")
 
 
 def judge(need: int, free: int) -> str:
@@ -817,27 +600,66 @@ def judge(need: int, free: int) -> str:
     return "ok"
 
 
-def assess(needs: dict, fss: dict[str, Fs], es_settled: int | None = None, es_old: int | None = None) -> dict:
+def _check_es_placement(lines, needs, fss, *, registration=False):
+    """ES の空きだけが分かる場合、同じディスクだと足りない組み合わせを明示する。"""
+    if fss["es"].key != ("es",):
+        return
+    es = next((line for line in lines if "es" in line["places"]), None)
+    if es is None or es["status"] == "short":
+        return
+    for line in lines:
+        if line is es or line["free_bytes"] is None or line["status"] == "short":
+            continue
+        combined = es["need_bytes"] + sum(needs[p] for p in line["places"])
+        status = judge(combined, min(es["free_bytes"], line["free_bytes"]))
+        if status == "short":
+            reason = f"{line['label']}と同じディスクか確認できません。同じ場合は約{fmt_bytes(combined)}必要で、空きが不足します"
+            es.update(status="unknown", reason=reason, text=f"{es['label']}: {reason}")
+            return
+        total = es["total_bytes"]
+        growth = sum(needs[p] for p in es["places"] + line["places"])
+        if not registration and total and (total - es["free_bytes"] + growth) / total >= ES_WATERMARK and es["status"] == "ok":
+            note = f"{line['label']}と同じディスクの場合は使用率が9割以上になる見込みです"
+            es.update(status="tight", text=f"{es['label']}: {note}")
+        elif status == "tight" and es["status"] == "ok":
+            note = f"{line['label']}と同じディスクの場合は約{fmt_bytes(combined)}必要で、余裕が少ない見込みです"
+            es.update(status="tight", text=f"{es['label']}: {note}")
+
+
+def assess(needs: dict, fss: dict[str, Fs], es_settled: int | None = None, es_old: int | None = None,
+           *, es_write: bool = False, registration: bool = False) -> dict:
     """置き場ごとの必要量（ES は取り込み中の最大）を、同じファイルシステム同士で合算して空きと比べる。
     ES の置き場は実行時の確かめと同じ `es_publish.space_need`（`es_old`＝今の索引の大きさ）で、埋め込みキャッシュだけの置き場は
     増分に途中で止める下限を足して見る。`es_settled` は ES が取り込みの終わりに詰まった後の大きさ（画面に添えるだけで判定には使わない）。
     """
+    if es_write and "es" not in needs:
+        needs = {**needs, "es": 0}
     groups: dict = {}
     for place in PLACES:
+        if place not in needs:
+            continue
         fs = fss[place]
         key = fs.key if fs.key is not None else ("unknown", place)
         g = groups.setdefault(key, {"fs": fs, "places": []})
+        if fs.free < g["fs"].free:
+            g["fs"] = fs
         g["places"].append(place)
     lines = []
     for g in groups.values():
         fs: Fs = g["fs"]
-        places = [p for p in g["places"] if needs.get(p, 0) > 0]
+        places = [p for p in g["places"] if needs.get(p, 0) > 0 or (es_write and p == "es")]
         if not places:
             continue
         grow = sum(needs[p] for p in places)
         need = grow
+        reserve = es_publish.MIN_FREE_BYTES
         if "es" in places:
             need = es_publish.space_need(es_old or 0, needs["es"], other_bytes=grow - needs["es"])
+            es_total = fss["es"].total or max((fss[p].total or 0) for p in g["places"])
+            if registration and es_total:
+                # 配布版のESが高水位に達する前に余裕を残す。巨大な装置では既定の上限を使う。
+                reserve = max(reserve, min(es_total // 10 + 1, 150 * GIB))
+                need = max(need, grow + reserve)
         elif "embed" in places:
             need = grow + es_publish.MIN_FREE_BYTES
         names = "・".join(PLACE_LABELS[p] for p in places)
@@ -849,17 +671,20 @@ def assess(needs: dict, fss: dict[str, Fs], es_settled: int | None = None, es_ol
         status = judge(need, fs.free)
         note = ""
         if need > grow:
-            note = f"。途中で止めないための空き {fmt_bytes(es_publish.MIN_FREE_BYTES)} を含みます"
-        if status == "ok" and "es" in places and fs.total and (fs.total - fs.free + grow) / fs.total >= ES_WATERMARK:
+            note = f"。途中で止めないための空き {fmt_bytes(reserve)} を含みます"
+        if not registration and status == "ok" and "es" in places and fs.total and (fs.total - fs.free + grow) / fs.total >= ES_WATERMARK:
             status = "tight"
             note += "。全文検索は使用率が9割を超えると新しい索引を作れなくなります"
         if "es" in places and es_settled:
             note += f"。全文検索の索引は取り込みが終わると約{fmt_bytes(es_settled)}に詰まります"
         verdict = {"ok": "足ります", "tight": "余裕が少ない見込みです", "short": "足りない見込みです"}[status]
+        if status == "short" and need - fs.free < 1024 ** 2:
+            verdict += f"。{need - fs.free:,}バイト不足"
         lines.append({"status": status, "label": names, "need_bytes": need, "free_bytes": fs.free,
                       "total_bytes": fs.total, "reason": None, "places": places,
-                      "text": f"{names}: 取り込みに必要な空き（取り込み中の最大）約{fmt_bytes(need)}／今の空き {fmt_bytes(fs.free)}"
+                      "text": f"{names}: 取り込みに必要な空き（取り込み中の最大）約{fmt_bytes(need)}／今の空き {fmt_bytes(fs.free, short=status == 'short')}"
                               f"（{verdict}）{note}"})
+    _check_es_placement(lines, needs, fss, registration=registration)
     lines.sort(key=lambda x: -STATUS_ORDER[x["status"]])
     worst = lines[0]["status"] if lines else "ok"
     return {"status": worst, "lines": lines, "need_bytes": sum(needs.values())}
@@ -878,13 +703,69 @@ class _Job:
     finished: float | None = None
     result: dict | None = None
     error: str | None = None
+    deferred: dict | None = None
 
 
 _JOBS: dict[str, _Job] = {}
 _LOCK = threading.Lock()
 
 
-def estimate_now(root: str, world_id: str | None, *, progress=None, deadline: float | None = None) -> dict:
+def fill_needs(world_id: str, missing: int, dim: int) -> dict | None:
+    """選択中の索引の不足分だけを見積もる。旧版の占有分は既に空きから引かれている。"""
+    from .es import base as es_base
+
+    if type(dim) is not int or dim <= 0:
+        return None
+    stats = es_base._req("GET", f"/{es_base._index(world_id)}/_stats/docs,store", timeout=3)
+    if not indices.complete_response(stats):
+        return None
+    primary = stats["_all"]["primaries"]
+    count, size = primary["docs"]["count"], primary["store"]["size_in_bytes"]
+    if type(count) is not int or count < missing or type(size) is not int or size <= 0:
+        return None
+    # 部分更新でも断片の本文を書き直す。
+    rewritten = size * missing / count
+    return {
+        "es": math.ceil((rewritten + missing * dim * _ES_VECTOR_BYTES_PER_DIM) * _ES_PEAK_FACTOR),
+        "embed": missing * _cache_row_bytes(dim),
+    }
+
+
+def estimate_fill(world_id: str) -> dict:
+    """公開中の不足分を補う追加容量。原本を走査せず、埋め込み先にも問い合わせない。"""
+    from .es import base as es_base, missing_vectors
+    from .publication import answers, binding
+
+    unknown = {"state": "ready", "mode": "fill", "status": "unknown", "lines": []}
+    try:
+        with answers.live_read(world_id):
+            if not binding.current(world_id):
+                return unknown
+            missing = missing_vectors.count_missing_vectors(world_id)
+            if missing is None:
+                return unknown
+            if not missing:
+                # 旧索引に vector_status がない場合も term は 0 件を返す。
+                mapping = es_base._req("GET", f"/{es_base._index(world_id)}/_mapping", timeout=3)
+                if not isinstance(mapping, dict) or len(mapping) != 1:
+                    return unknown
+                fields = next(iter(mapping.values()))["mappings"]["properties"]
+                if fields.get("vector_status", {}).get("type") != "keyword":
+                    return unknown
+                return {**unknown, "status": "ok", "missing": 0, "needs": {}, "need_bytes": 0}
+            dim = (indices._index_meta(world_id) or {}).get("dim")
+            needs = fill_needs(world_id, missing, dim)
+            if needs is None:
+                return unknown
+            cache = worlds.semantic_dir(world_id)
+        fss = {"es": docker_filesystems()[0], "embed": fs_of(cache)}
+        return {**assess(needs, fss), "state": "ready", "mode": "fill", "missing": missing, "needs": needs}
+    except Exception:
+        _log.warning("disk_estimate: 埋め込みの不足分を確認できません", exc_info=True)
+        return unknown
+
+
+def estimate_now(root: str, world_id: str | None, *, job=None, progress=None, deadline: float | None = None) -> dict:
     """原本を数えて見積もりを作る（同期）。DB・ES・Docker・ディスクの外部境界はここから呼ぶ。"""
     mode = "update" if world_id else "register"
     manifest = None
@@ -892,37 +773,129 @@ def estimate_now(root: str, world_id: str | None, *, progress=None, deadline: fl
         row = store.get_world(world_id) or {}
         manifest = row.get("last_manifest") or {}
     total, delta = count_sources(root, manifest=manifest, deadline=deadline, progress=progress)
+    if world_id:
+        from .publication import binding, state
+        with binding.select(world_id, (state.read(world_id) or {}).get("live")):
+            return _estimate(total, delta, world_id, mode, place_filesystems(world_id), last_sig=row.get("last_sig"))
+    fss = place_filesystems("_new")
+    res = _estimate(total, delta, world_id, mode, fss)
+    if job is not None:
+        job.deferred = _estimate(total, delta, world_id, mode, fss, without_vectors=True)
+    return res
+
+
+def _preview_rebuild(world_id, last_sig, *, same_files):
+    """再索引、派生の再生成、変換方式の変更に伴う全体更新の要否。複数の版が同時に変わることもある。"""
+    from .es import freshness
+    from .ingest.derived import sigs
+
+    meta, failed = indices._index_meta_read(world_id, timeout=2)
+    if failed or not meta:
+        return True, True, True
+    arms = freshness._arms_config_sig()
+    if arms is None:
+        return None, True, True
+    if meta.get("arms_sig") != arms:
+        return True, True, True
+    if meta.get("human_md_sig") != sigs._current_human_md_sig():
+        return True, True, False
+    drift = freshness.version_drift(world_id, meta, preview=True)
+    if drift == "unconfirmed":
+        return None, False, False
+    if not last_sig or meta.get("content_sig") != last_sig or drift:
+        return True, False, False
+    count = indices.count(world_id)
+    if count is None:
+        return None, False, False
+    stamped = meta.get("doc_count")
+    if not same_files:  # 部分更新は件数の印がない索引も全体再構築に戻す（partial._decide）。
+        return count != stamped, False, False
+    rebuild = (not count and stamped != 0) or (stamped is not None and count != stamped)
+    return rebuild, False, False
+
+
+def _estimate(total, delta, world_id, mode, fss, *, without_vectors=False, last_sig=None):
     # 更新の足場: 今の ES の実測・キャッシュのリンク状況
-    es_actual = indices.store_bytes(world_id) if world_id else None
-    linked = conv_cache_linked(world_id) if world_id else True
-    dim, dim_known = _embed_dim(world_id)
-    split_bytes = log_files.read_policy(log_setup.run_dir())["log_max_mb"] * log_files.MIB
-    needs = compute_needs(total, delta if world_id else None, mode=mode, dim=dim, linked=linked,
-                          es_actual=es_actual, split_bytes=split_bytes)
-    fss = place_filesystems(world_id or "_new")
-    settled = compute_needs(total, delta if world_id else None, mode=mode, dim=dim, linked=linked,
-                            es_actual=es_actual, split_bytes=split_bytes, settled=True)
-    res = assess(needs, fss, es_settled=settled["es"], es_old=es_actual)
-    res["es_settled_bytes"] = settled["es"]
     changed = _file_total(delta) if world_id else None
     removed = int(delta.get("removed") or 0) if world_id else 0
+    same_files = bool(world_id) and not changed and not removed
+    # 部分更新でも版が変われば全体を作り直す。全件が変更対象なら既に全件分を見込んでいる。
+    rebuild, regenerate, full_update = False, False, False
+    if same_files or (world_id and changed < _file_total(total)):
+        rebuild, regenerate, full_update = _preview_rebuild(world_id, last_sig, same_files=same_files)
+    rebuild_es = rebuild is not False
+    es_write = bool(world_id) and (not same_files or rebuild_es)
+    if es_write:
+        names = indices._concrete_indices(world_id)
+        es_actual = None if names is None else indices._store_bytes(names) if names else 0
+    else:
+        es_actual = None
+    linked = (not regenerate and conv_cache_linked(world_id)) if world_id else initial_cache_linked()
+    dim, dim_known = (0, True) if without_vectors else disk_estimate_dim.embed_dim(world_id)
+    max_rows = None
+    if dim:   # 既存は索引を作ったときの行数、新規登録は今の設定の行数
+        max_rows = (table_rows.for_world(world_id) if world_id
+                    else embed_config.effective_embed_table_max_rows(store.get_system_settings()))
+    split_bytes = log_files.read_policy(log_setup.run_dir())["log_max_mb"] * log_files.MIB
+    changes = total if full_update else delta if world_id else None
+    needs = compute_needs(total, changes, mode=mode, dim=dim, linked=linked,
+                          es_actual=es_actual, rebuild_es=rebuild_es, split_bytes=split_bytes, max_rows=max_rows)
+    settled = compute_needs(total, changes, mode=mode, dim=dim, linked=linked,
+                            es_actual=es_actual, rebuild_es=rebuild_es, split_bytes=split_bytes, settled=True,
+                            max_rows=max_rows)
+    needs = registration_cache_needs(needs, world_id or None, dim)
+    if rebuild is None:
+        fss = {**fss, "es": Fs(None, reason="索引の再構築が必要か確認できません")}
+    elif es_write and es_actual is None:
+        fss = {**fss, "es": Fs(None, reason="既存索引の容量を確認できません")}
+    if world_id and needs["embed"]:
+        from .es import embed_cache
+
+        # 1 行の大きさは、f32 も含めて `registration_cache_needs` で直してある。
+        if embed_cache._embed_cache_kind(embed_cache._embed_cache_db_path(world_id)) == "json":
+            fss = {**fss, "embed": Fs(None, reason="旧形式の埋め込みキャッシュの増加量を確認できません")}
+    # 空の索引に置き換える場合も、実行時には書き込み前に空きの下限を確認する。
+    res = assess(needs, fss, es_settled=settled["es"], es_old=es_actual,
+                 es_write=es_write or (not world_id and _file_total(total) > 0), registration=not world_id)
+    if not dim_known and needs["embed"]:
+        for line in res["lines"]:
+            if {"es", "embed"}.intersection(line["places"]):
+                line["text"] += "。埋め込みの次元を確認できないため、最大の次元で見積もっています"
+    ocr_unknown = ocr_unknown_files(total if changes is None else changes)
+    if ocr_unknown:
+        for line in res["lines"]:
+            if {"es", "embed", "ocr"}.intersection(line["places"]):
+                line["text"] += f"。{ocr_unknown:,}件の資料は画像の数が分からず、文字読み取りで増える分を含んでいません"
+    res["es_settled_bytes"] = settled["es"]
     res.update({
         "mode": mode,
         "files": _file_total(total),
         "bytes": sum(v[1] for v in total["families"].values()),
         "changed_files": changed,
         "needs": needs,
-        "unchanged": bool(world_id) and not changed and not removed,
+        "unchanged": same_files and not rebuild_es,
         "embed_dim_known": dim_known,  # 偽のとき、ベクトルの分は最大側の次元で見た概算
     })
     return res
 
 
+def _job_key(root: str, world_id: str | None) -> str:
+    """公開先や登録時の割り当てが変わったら、前の見積もりを使わない。"""
+    from .publication import binding, state
+    live = (state.read(world_id) or {}).get("live") if world_id else None
+    return binding.fingerprint([world_id, root, live, store.get_system_settings()])
+
+
 def _run(job_key: str) -> None:
     job = _JOBS[job_key]
     try:
-        res = estimate_now(job.root, job.world_id, deadline=time.monotonic() + _WALK_DEADLINE_SEC,
+        res = estimate_now(job.root, job.world_id, job=job, deadline=time.monotonic() + _WALK_DEADLINE_SEC,
                            progress=lambda n: setattr(job, "scanned", n))
+        if job_key != _job_key(job.root, job.world_id):
+            with _LOCK:
+                if _JOBS.get(job_key) is job:
+                    del _JOBS[job_key]
+            return
         job.result, job.state = res, "ready"
     except Exception as e:
         _log.warning("disk_estimate: 見積もりに失敗しました root=%s (%s)", job.root, e.__class__.__name__,
@@ -932,19 +905,22 @@ def _run(job_key: str) -> None:
         job.finished = time.monotonic()
 
 
-def _snapshot(job: _Job) -> dict:
+def _snapshot(job: _Job, without_vectors: bool) -> dict:
     out = {"state": job.state, "mode": job.mode, "scanned": job.scanned}
     if job.state == "ready":
-        out.update(job.result or {})
+        out.update((job.deferred if without_vectors else job.result) or {})
     elif job.state == "failed":
         out["message"] = "必要な空きを見積もれませんでした。取り込みはそのまま始められます"
     return out
 
 
-def request_estimate(root: str, world_id: str | None) -> dict:
+def request_estimate(root: str, world_id: str | None, *, without_vectors: bool = False) -> dict:
     """見積もりを始める（同じ場所を数え中ならそれに合流・数えている場所が `_MAX_RUNNING` あれば始めずに「数え中」を返す）。
     数え終えていればその結果を返す。何度呼んでもよい。"""
-    key = f"{world_id or '-'}|{root}"
+    try:
+        key = _job_key(root, world_id)
+    except Exception:
+        return {"state": "failed", "message": "見積もりに必要な設定を確認できませんでした"}
     now = time.monotonic()
     with _LOCK:
         for k in [k for k, j in _JOBS.items() if j.finished and now - j.finished > _RESULT_TTL_SEC]:
@@ -961,22 +937,26 @@ def request_estimate(root: str, world_id: str | None) -> dict:
                 return {"state": "counting", "mode": mode, "scanned": 0}
             job = _JOBS[key] = _Job(root=root, world_id=world_id, mode=mode)
             threading.Thread(target=_run, args=(key,), name="disk-estimate", daemon=True).start()
-        return _snapshot(job)
+        return _snapshot(job, without_vectors and not world_id)
 
 
-def latest(root: str, world_id: str | None) -> dict | None:
+def latest(root: str, world_id: str | None, *, without_vectors: bool = False) -> dict | None:
     """直近に数え終えた結果（無ければ None）。取り込みを始めたときのログ用。"""
+    try:
+        key = _job_key(root, world_id)
+    except Exception:
+        return None
     with _LOCK:
-        job = _JOBS.get(f"{world_id or '-'}|{root}")
+        job = _JOBS.get(key)
         if job is None or job.state != "ready" or not job.finished or time.monotonic() - job.finished > _RESULT_TTL_SEC:
             return None
-        return job.result
+        return job.deferred if without_vectors and not world_id else job.result
 
 
-def log_start(op: str, root: str, world_id: str | None) -> None:
+def log_start(op: str, root: str, world_id: str | None, *, without_vectors: bool = False) -> None:
     """取り込みを始めたときの 1 行ログ。見積もりが無い・読めないときもその旨を残す。警告つきで始めたなら WARNING。"""
     try:
-        res = latest(root, world_id)
+        res = latest(root, world_id, without_vectors=without_vectors)
         if res is None:
             _log.info("disk_estimate: 取り込み開始 op=%s world=%s 見積もりなし", op, world_id)
             return

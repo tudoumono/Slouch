@@ -34,22 +34,31 @@ $('version').addEventListener('change', () => { showCurPath(); $('eshits').inner
 // ---- 下段（取り込み状況）の再同期（登録/削除/更新後に呼び直す） ----
 // 資料フォルダは全体で1本のため選択の余地が無い。`#version` は下段の各処理（load()/searchEs()/scope ツリー）が読む値として残し、UI としては常に隠す。
 async function reloadStatusSection(_preferredWorldId) {
-  let ws = [];
+  if (_accessLost) return;
+  let ws = null;
   try {
     ws = await fetchWorldsShared();
+    _worldsError = '';
   } catch (e) {
-    ws = [];
+    if (isAccessError(e)) { loseAccess(); return; }
+    _worldsError = (e && e.message) || '応答がありません';
   }
-  _roots = Object.fromEntries(ws.map((x) => [x.world_id, x.root_path]));
-  $('version').innerHTML = ws.length
-    ? ws.map((x) => `<option value="${esc(x.world_id)}">${esc(x.label || x.world_id)}</option>`).join('')
-    : '<option value="">（資料フォルダ未登録）</option>';
+  if (_accessLost) return;
   const f = $('version').closest('.field');
   if (f) f.style.display = 'none';
-  $('version').value = ws[0] ? ws[0].world_id : '';
-  showCurPath();
+  // 取得の失敗は未登録を意味しない。選択中のフォルダが分かっていれば残し、復旧状態の監視を続ける。
+  if (ws || !Object.keys(_roots).length) {
+    const known = ws || [];
+    _roots = Object.fromEntries(known.map((x) => [x.world_id, x.root_path]));
+    $('version').innerHTML = known.length
+      ? known.map((x) => `<option value="${esc(x.world_id)}">${esc(x.label || x.world_id)}</option>`).join('')
+      : `<option value="">${ws ? '（資料フォルダ未登録）' : '（資料フォルダを確認できません）'}</option>`;
+    $('version').value = known[0] ? known[0].world_id : '';
+    showCurPath();
+  }
   if (embeddedFolders && !$('tab-overview').hidden) {
     _pv = null;
+    loadInfinityStatus($('version').value);   // 一覧は読まないが、監視の対象は今のフォルダへ切り替える
     return;
   }
   await load();
@@ -63,18 +72,22 @@ document.getElementById('tabarea').addEventListener('click', event => {
 // ---- 上段一覧＋下段セレクタの同時再同期（fetchWorldsShared() を共有＝/worlds 取得は1回） ----
 // 取り込みに関する注意は、状態ごとの結果と合わせて画面上部の1か所へまとめる。
 async function loadWorkerBanner() {
+  if (_accessLost) return;
   try {
     const w = await api('GET', '/ingest/workers');
+    if (_accessLost) return;
     _workerAlerts = [w.message, w.ocr_message].filter(Boolean);
   } catch (e) {
+    if (isAccessError(e)) { loseAccess(); return; }
     _workerAlerts = [];
   }
   renderNoticeCenter();
 }
 
 function reloadAll(preferredWorldId) {
+  if (_accessLost) return;
   loadWorkerBanner();
-  loadList();
+  loadList();                              // 下段より先に呼ぶ: 下段の状態表示が、ここで始まる `/status` の応答待ちに相乗りする
   reloadStatusSection(preferredWorldId);
 }
 

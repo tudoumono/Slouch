@@ -5,11 +5,13 @@
 """
 from __future__ import annotations
 
+import errno
 import json
 import logging
 from pathlib import Path
 
 from .. import json_io
+from . import background
 
 _log = logging.getLogger("sherpa.ingest.convert")
 
@@ -110,7 +112,9 @@ def _build_vlm_observation_set(extracted_evidence, rel: str, assets_dir: Path):
     try:
         return vision_arm.build_asset_observations(
             extracted_evidence, decisions=decisions, asset_root=assets_dir)
-    except Exception:
+    except Exception as exc:
+        if isinstance(exc, OSError) and exc.errno == errno.ENOSPC and background.in_run():
+            raise background.LowDiskStop(None, background.DISK_SPACE_EXHAUSTED) from exc
         # 補足観測は任意。VLM/Set 構築の想定外失敗で Canonical の rag.md 生成を巻き添えにしない
         _log.warning(
             "VLM 補足観測の生成に失敗しました（Canonical の生成は継続）: %s", rel, exc_info=True)
@@ -143,8 +147,9 @@ def _merge_provenance_metadata(md_path: Path, values: dict) -> None:
         raw.update(values)
         json_io.write_text_atomic(
             meta_path, json.dumps(raw, ensure_ascii=False, sort_keys=True, indent=2) + "\n")
-    except (OSError, ValueError):
-        pass
+    except (OSError, ValueError) as exc:
+        if isinstance(exc, OSError) and exc.errno == errno.ENOSPC and background.in_run():
+            raise background.LowDiskStop(None, background.DISK_SPACE_EXHAUSTED) from exc
 
 
 def record_figure_notes(dr: Path, rel: str, pending_meta: dict, drops: dict, *, refresh: bool = False) -> list[str]:

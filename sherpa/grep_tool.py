@@ -14,7 +14,7 @@ from collections import deque
 from pathlib import Path
 
 from . import grep_ocr
-from .grep_roots import VerifiedRag, _prepare_roots, _walk_pruned
+from .grep_roots import HUMAN_ROOT, VerifiedRag, _prepare_roots, _walk_pruned
 from . import layer as layer_mod
 from . import scope_infer
 from . import text_encoding
@@ -24,6 +24,7 @@ from .grep_clip import (  # noqa: F401
     _HIT_CONTEXT_LINES, _assemble_lines, _clip_utf8_bytes,
     _match_char, clip_hit_text, match_span,
 )
+from .grep_long_line import _LOGICAL_BREAK_RE, _LongLine  # noqa: F401
 from .ingest import text_kind
 
 _log = logging.getLogger("sherpa")
@@ -56,66 +57,6 @@ _GREP_LINE_MAX_BYTES = 2 * 1024 * 1024
 
 # 隣接ヒット窓の重複排除（`grep_search` 内 `seen`）に使う小さな有界窓。重複が起こり得るのは直近の窓どうしだけ。
 _SEEN_RECENT_MAX = 16
-
-
-# `str.splitlines()` が行の区切りとみなす文字（`\n` は読み取り側で除いてあるので含めない）。
-_LOGICAL_BREAK_RE = re.compile("[\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
-
-
-class _LongLine:
-    """上限を超えた 1 行を、メモリを有界に保ったまま最後まで見る。先頭の `line_max` バイトと、語の長さぶん重ねた区切り窓を順に `matcher` で調べ、一致した区切りを返す。"""
-
-    def __init__(self, line_max: int, seam: int, matcher, encoding: str = "utf-8"):
-        self._line_max = line_max
-        self._encoding = "utf-8" if encoding == "utf-8-sig" else encoding
-        self._seam = seam
-        self._matcher = matcher
-        self._head = b""
-        self._win = b""
-        self._hit_head = False
-        self._hit_win: bytes | None = None
-        self.overflowed = False  # 行の途中に行区切りがあり窓を使えない（窓では行番号が狂う）。先頭だけを返す
-        self._scan_tail = b""
-
-    def _has_inner_break(self, part: bytes) -> bool:
-        """これまでに渡した全部の片（窓の側も含む）に、行末の CR 以外の論理改行があるか。多バイトの区切り文字が片の境目をまたぐ分は直前の 3 バイトを重ねて拾う。"""
-        data = self._scan_tail + part
-        self._scan_tail = data[-3:]
-        text = text_encoding.decode(data, self._encoding)
-        return bool(_LOGICAL_BREAK_RE.search(text[:-1] if text.endswith("\r") else text))
-
-    def feed(self, part: bytes) -> None:
-        if self.overflowed:
-            return
-        broke = bool(part) and self._has_inner_break(part)
-        if len(self._head) < self._line_max:
-            take = part[: self._line_max - len(self._head)]
-            self._head += take
-            part = part[len(take):]
-            if len(self._head) == self._line_max and not broke:
-                self._hit_head = bool(self._matcher(self._head))
-                self._win = self._head[-self._seam:]
-        if broke:
-            self.overflowed = True
-            return
-        if not part or self._hit_head or self._hit_win is not None:
-            return
-        self._win += part
-        if len(self._win) >= self._line_max:
-            if self._matcher(self._win):
-                self._hit_win = self._win
-            self._win = self._win[-self._seam:]
-
-    @property
-    def windowed(self) -> bool:
-        return self._hit_win is not None and not self._hit_head
-
-    def finish(self) -> bytes:
-        if self.overflowed:
-            return self._head
-        if not self._hit_head and self._hit_win is None and self._win and self._matcher(self._win):
-            self._hit_win = self._win
-        return self._head if self._hit_win is None or self._hit_head else self._hit_win
 
 
 class _CappedStreamReader:
@@ -289,7 +230,10 @@ def _resolve_entry(p: Path, rootr: Path, is_derived: bool, der_rag, scope_paths,
             if origin_rel not in der_rag.documents or p.absolute() != rootr / rel:
                 return None
             der_rag = der_rag.root
-        if preferred_derived_name(der_rag, origin_rel) != rel:
+        if is_derived == HUMAN_ROOT:
+            if rel.endswith(_RAG_SUFFIX):  # 人向けの木に紛れた rag 名を、別の原本の名前として通さない
+                return None
+        elif preferred_derived_name(der_rag, origin_rel) != rel:
             return None
         rel = origin_rel
         # 秘匿名は派生 MD の物理名から復元した原本名で判定する（派生ツリーの走査には `classify_document` の秘匿除外が掛からないため）。
@@ -297,7 +241,7 @@ def _resolve_entry(p: Path, rootr: Path, is_derived: bool, der_rag, scope_paths,
             _log.warning("grep_search: 秘匿名のため派生MDを対象外にしました（ext=%s）",
                          Path(origin_rel).suffix.lower())
             return None
-    elif is_derived and isinstance(der_rag, VerifiedRag):
+    elif is_derived and (is_derived == HUMAN_ROOT or isinstance(der_rag, VerifiedRag)):
         return None
     if not scope.in_scope(rel, scope_paths):  # 範囲外の文書はそもそも読まない
         return None
@@ -352,7 +296,8 @@ def _discover_candidates(terms: list, roots_spec: list, world: str, *, cacheable
     bad_dirs: list = []
     skip_exts: tuple = ()
     try:
-        if sig is not None:  # 資料フォルダの署名があるときだけ、rg に歩かせない場所を決める（`rg_prune`）
+        # 資料フォルダの署名があるときだけ、rg に歩かせない場所を決める（`rg_prune`）。人向け MD の指定では、`.rag.md` がある文書の `md/` を省く計画を使わない
+        if sig is not None and all(d != HUMAN_ROOT for _r, d in roots_spec):
             pl = rg_prune.plan(world, orig_roots, der_roots, sig, budget, scope=sp)
             skip_exts = tuple(pl["skip_exts"])
             der_roots = rg_prune.derived_roots(der_roots, pl)
@@ -719,7 +664,8 @@ def _scan_entry(p: Path, rel: str, is_derived: bool, ctx: _TermScan) -> bool:
             seam_bytes=4 * len(ctx.ql) + 8, encoding=enc)
         is_md = is_derived or p.suffix.lower() in _MD_EXT
         is_ocr = is_derived == grep_ocr.OCR_ROOT
-        hits = _FileHits(p, rel, encoding_caution, ctx, "ocr" if is_ocr else None)
+        source = "ocr" if is_ocr else "human" if is_derived == HUMAN_ROOT else None
+        hits = _FileHits(p, rel, encoding_caution, ctx, source)
         try:
             lines = _numbered_lines(reader, enc, ctx.deadline)
             if is_md:
@@ -825,7 +771,8 @@ def _term_entries(cand, spec: list, der_rag, scope_paths, want, deadline, rules)
 
 
 def _grep_terms(terms: list, world: str, roots, max_hits: int, scope_paths, deadline, layer, truncated_docs,
-                offset: int, stats, engine: str, partial_on_deadline: bool = False, ocr: bool = False) -> dict:
+                offset: int, stats, engine: str, partial_on_deadline: bool = False, ocr: bool = False,
+                human: bool = False) -> dict:
     """`terms`（前後の空白を除いた空でない語）ごとのヒットを `{語: ヒット列}` で返す。`grep_search` の入口。
     ① 範囲の根（roots_spec）を決める ② 候補のファイルを rg の 1 回の走査で集める（rg が無い・失敗したら `rg_search.RgUnavailable`）
     ③ 語ごとに `_search_term` でヒットを選抜する ④ OCR の当たりに画像の場所などの印を付ける。
@@ -843,7 +790,7 @@ def _grep_terms(terms: list, world: str, roots, max_hits: int, scope_paths, dead
 
     if not valid_world(world):
         return {t: [] for t in terms}
-    roots_spec, _wd, der_rag = _prepare_roots(world, roots, ocr=ocr)
+    roots_spec, _wd, der_rag = _prepare_roots(world, roots, ocr=ocr, human=human)
     body_spec = [(r, d) for r, d in roots_spec if d != grep_ocr.OCR_ROOT]
     ocr_spec = [(r, d) for r, d in roots_spec if d == grep_ocr.OCR_ROOT]
     use_cache = roots is None
@@ -888,7 +835,8 @@ def _grep_terms(terms: list, world: str, roots, max_hits: int, scope_paths, dead
 def grep_search(query: str, world: str = "v1", roots=None, max_hits: int = 50,
                 scope_paths=None, deadline: float | None = None, layer=None,
                 truncated_docs: list | None = None, offset: int = 0, stats: dict | None = None, *,
-                engine: str = "auto", partial_on_deadline: bool = False, ocr: bool = False):
+                engine: str = "auto", partial_on_deadline: bool = False, ocr: bool = False,
+                derived_view: str = "rag"):
     """`query` を含む行を world のフォルダ木から探し、根拠つきヒットを返す（read-only）。
     各ヒット: `{doc_id(=rel_path), path(内部用・API 非露出), ext, line, span:[start,end], text, match}`。
     MD は該当見出し節を `text`/`span`、ソースは該当行＋前後数行。同一 (doc, 節) は 1 件に集約する。
@@ -921,8 +869,16 @@ def grep_search(query: str, world: str = "v1", roots=None, max_hits: int = 50,
 
     `ocr`（既定 False）: 真なら OCR の平文の木も歩く。OCR の当たりは `source: "ocr"` と `ocr`（画像 ID・場所・原画像の開き方）を持ち、
     最初のページ（`offset` 0）だけ、本文の当たりの後ろに本文とは別の枠（`grep_ocr.quota`）まで並ぶ。枠を超えた数は `stats["ocr_more_hits"]`。
+
+    `derived_view`（既定 `"rag"`）: `"rag"` は文書ごとに rag 優先で 1 つだけ読む。`"human"` は本文として人向け MD だけを読む（`.rag.md` の有無によらない・原本の木と rag は読まない）。
+    `"human"` の当たりは `source: "human"` を持つ。`line`・`span`・`char` は人向け MD の位置で、`.rag.md` がある文書では read_around／read_doc の行番号と一致しない。
+    根の明示（`roots`）とは併用できない。未知の値とあわせて `ValueError`。
     設計: docs/design/rag.md「読み取り部品の道具」
     """
+    if derived_view not in ("rag", "human"):
+        raise ValueError(f"derived_view は rag か human です: {derived_view!r}")
+    if derived_view == "human" and roots is not None:
+        raise ValueError("derived_view='human' は roots と併用できません")
     if deadline is not None and time.monotonic() > deadline:
         if not (partial_on_deadline and stats is not None):
             raise GrepDeadlineExceeded("grep 走査がデッドラインを超えました")
@@ -932,4 +888,4 @@ def grep_search(query: str, world: str = "v1", roots=None, max_hits: int = 50,
     if not q:
         return []
     return _grep_terms([q], world, roots, max_hits, scope_paths, deadline, layer, truncated_docs, offset, stats,
-                       engine, partial_on_deadline, ocr)[q]
+                       engine, partial_on_deadline, ocr, derived_view == "human")[q]

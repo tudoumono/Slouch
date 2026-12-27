@@ -9,7 +9,8 @@ from __future__ import annotations
 
 # ルートの登録（import の副作用）。順序はルート表と OpenAPI の並びを決める
 from . import (  # noqa: F401,I001
-    base, models, preview, listing, run_summary, dispatch, status, registry, resolve_routes, change, ingest_runs)
+    base, models, preview, listing, run_summary, dispatch, status, registry, resolve_routes, change, resume_plan,
+    ingest_runs)
 
 __all__ = ["base", "change", "dispatch", "ingest_runs", "listing", "models", "preview", "registry", "resolve_routes",
-           "run_summary", "status"]
+           "resume_plan", "run_summary", "status"]

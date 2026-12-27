@@ -37,17 +37,23 @@ class StopRequested(Exception):
 
 
 LOW_DISK_STOP_REASON = "low_disk"
+DISK_SPACE_EXHAUSTED = "disk_space_exhausted"
+DISK_SPACE_EXHAUSTED_MESSAGE = "書き込み先の空き容量が不足したため、取り込みを停止しました。保存先や一時領域の空きを確保してから「更新」を押してください。"
 
 
 class LowDiskStop(StopRequested):
     """ディスクの空きが少ないため、取り込みが区切りで止まった（起動時に自動では再開しない＝利用者が「更新」を押すまで待つ）。"""
 
-    def __init__(self, free_bytes: int):
+    def __init__(self, free_bytes: int | None, failure_reason: str | None = None, *, other_reasons=()):
+        self.other_reasons = other_reasons
+        self.failure_reason = failure_reason
         self.free_bytes = free_bytes
-        super().__init__(low_disk_message(free_bytes))
+        super().__init__(DISK_SPACE_EXHAUSTED_MESSAGE if failure_reason == DISK_SPACE_EXHAUSTED else low_disk_message(free_bytes))
 
 
-def low_disk_message(free_bytes: int) -> str:
+def low_disk_message(free_bytes: int | None) -> str:
+    if free_bytes is None:
+        return "索引やキャッシュの容量を確認できないため取り込みを止めました。保存先を確認して「更新」を押してください。"
     return f"ディスクの空きが少ないため取り込みを止めました（空き {free_bytes / 1024 ** 3:.1f} GB）"
 
 
@@ -55,9 +61,14 @@ def stop_record(exc: BaseException) -> dict:
     """止まった run の記録に足す欄（`stop_reason`）と注意の flag。空きの不足で止まったときだけ中身がある。"""
     if not isinstance(exc, LowDiskStop):
         return {}
-    return {"stop_reason": LOW_DISK_STOP_REASON,
-            "flags": [{"doc": None, "action": "warn",
-                       "reason": f"low_disk_stop:{exc.free_bytes / 1024 ** 3:.1f}"}]}
+    reason = "disk_space_unknown" if exc.free_bytes is None else f"low_disk_stop:{exc.free_bytes / 1024 ** 3:.1f}"
+    if exc.failure_reason == DISK_SPACE_EXHAUSTED:
+        reason = DISK_SPACE_EXHAUSTED
+    flags = [{"doc": None, "action": "warn", "reason": reason}]
+    if exc.failure_reason and exc.failure_reason != reason:
+        flags.append({"doc": None, "action": "warn", "reason": exc.failure_reason})
+    flags.extend({"doc": None, "action": "warn", "reason": r} for r in exc.other_reasons)
+    return {"stop_reason": LOW_DISK_STOP_REASON, "flags": flags}
 
 
 _accepting = True                  # lifespan shutdown が False にする（新規受付停止）
@@ -74,13 +85,13 @@ def request_stop() -> None:
 
 
 def stop_requested() -> bool:
-    """停止要求が立っていて、かつ呼び出し元が取り込みの run を実行しているスレッドか。それ以外（直接呼び出し・テスト）は常に False。"""
-    return _stop_event.is_set() and getattr(_tls, "run_id", None) is not None
+    """停止要求が立っていて、かつ呼び出し元が取り込みの run かその後追いを実行しているスレッドか。それ以外（直接呼び出し・テスト）は常に False。"""
+    return _stop_event.is_set() and (in_run() or in_followup())
 
 
 def stop_signal() -> threading.Event | None:
-    """この run の停止要求のイベント（取り込みの run のスレッド以外は None）。`stop_requested` が効かない、run の送信用のスレッドへ渡す。"""
-    return _stop_event if in_run() else None
+    """この run・後追いの停止要求のイベント（どちらでもないスレッドでは None）。`stop_requested` が効かない、送信用のスレッドへ渡す。"""
+    return _stop_event if in_run() or in_followup() else None
 
 
 def raise_if_stop_requested() -> None:
@@ -105,12 +116,13 @@ def in_followup() -> bool:
 
 @contextlib.contextmanager
 def followup_scope():
-    """run の後追い（LLM 成形の反映など）の間だけ、ディスクの空きの確認（`es.checkpoints._space_point`）を有効にする。"""
+    """run の後追い（LLM 成形の反映など）の間だけ、ディスクの空きの確認（`es.checkpoints._space_point`）と停止要求を有効にする。"""
+    before = in_followup()
     _tls.followup = True
     try:
         yield
     finally:
-        _tls.followup = False
+        _tls.followup = before
 
 
 def bind_run(run_id: int) -> None:

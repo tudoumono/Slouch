@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .... import mcp_context, redact_keys, search_cache
 from .... import text_encoding
-from . import base, direct_text, doc_paths, missing_doc
+from . import base, derived_view, direct_text, doc_paths, missing_doc
 
 
 # doc_outline の見出し検出（ATX 形式・レベル 1〜3 のみ）。構造の当たり付けに要る大枠だけを返し、細部は read_doc／read_around に委ねる。`\s+` を要求して `#!/bin/sh` 等を誤検出しない
@@ -44,6 +44,21 @@ def _reading(f, doc_id: str):
             ctx.read_version = before
 
 
+def _open_view(args: dict, world: str, doc_id: str, sp, layer, deadline: float | None) -> tuple:
+    """`derived_view` に従って本文を開き、`(f, エラー, 人向けか)` を返す。
+    OCR の平文は 1 つしか無いので、人向けの検索から続けて `human` のまま渡されても同じものを開く。"""
+    human, view_error = derived_view.parse(args)
+    if view_error:
+        return None, {"error": view_error, "error_code": base._READ_INVALID_ARGS_ERROR_CODE}, False
+    if human and doc_paths._ocr_origin(doc_id) is None:
+        f, err = doc_paths._open_doc_stream(world, doc_id, sp, layer, human=True)
+        return f, err, True
+    f, err = direct_text.open_text(world, doc_id, sp, layer, deadline)
+    if err is not None:
+        err = missing_doc.explain(err, world, doc_id, sp, layer, deadline=deadline)
+    return f, err, False
+
+
 @dataclass
 class _AroundWindow:
     """read_around が流し読みで集めた窓の行と、読み終えたときの状態。"""
@@ -53,6 +68,7 @@ class _AroundWindow:
     key_tracker: redact_keys.KeyBlockRedactor
     reader: object
     encoding_caution: object
+    human: bool = False
 
 
 def _around_window(f, doc_id: str, line: int, window: int, deadline: float | None) -> _AroundWindow:
@@ -102,7 +118,7 @@ def _around_result(win: _AroundWindow, doc_id: str, full_text: str, full_lines: 
         else:
             around_next = {"next_line": collected[0][0]}
     # `encoding_caution` は `text` より前に置く（後ろだと大きな本文の陰で切り落とされる）
-    result: dict = {"doc_id": doc_id}
+    result: dict = {"doc_id": doc_id, **({"derived_view": derived_view.HUMAN} if win.human else {})}
     if win.encoding_caution:  # 対象外にしないが符号化の読み取りが不確実な資料の印
         result["encoding_caution"] = win.encoding_caution
     result["text"] = body
@@ -158,10 +174,11 @@ def _run_read_around(args: dict, world: str, sp, layer, deadline: float | None, 
     # 上限は 200 を後退させず、`READ_WINDOW`／`window_cap` が 200 を超えたときだけ追随する（既定・LLM 指定のどちらの値にも適用する）
     window = max(1, min(window, max(200, window_cap or base.READ_WINDOW)))
     # 層外は `_safe_doc_path` に `layer` を渡し、`classify_document` 確定後の判定で拒否する。symlink TOCTOU 対策は `_open_doc_stream` に集約済み
-    f, err = direct_text.open_text(world, doc_id, sp, layer, deadline)
+    f, err, human = _open_view(args, world, doc_id, sp, layer, deadline)
     if err is not None:
-        return (missing_doc.explain(err, world, doc_id, sp, layer, deadline=deadline), docs, cites, cards)
+        return (err, docs, cites, cards)
     win = _around_window(f, doc_id, line, window, deadline)
+    win.human = human
     red_lines = redact_keys.redact_window_lines([t for _, t in win.collected], base._redact_plain,
                                                 win.key_tracker.in_key_block)
     text = "\n".join(f"{i}: {r}" for (i, _), r in zip(win.collected, red_lines))
@@ -267,9 +284,9 @@ def _run_read_doc(args: dict, world: str, sp, layer, deadline: float | None, win
     except (TypeError, ValueError):
         return ({"error": "start_char は整数で",
                 "error_code": base._READ_INVALID_ARGS_ERROR_CODE}, docs, cites, cards)
-    f, err = direct_text.open_text(world, doc_id, sp, layer, deadline)
+    f, err, human = _open_view(args, world, doc_id, sp, layer, deadline)
     if err is not None:
-        return (missing_doc.explain(err, world, doc_id, sp, layer, deadline=deadline), docs, cites, cards)
+        return (err, docs, cites, cards)
     # 1 回のページ幅は read_around と同じ「200 行フロア」（`max(200, window_cap or READ_WINDOW)`）
     page = max(200, window_cap or base.READ_WINDOW)
     # `total_lines` の申告には全行数のカウントが要るが、行の内容はページ窓（`[start-1, target_end)`）の外なら保持しない
@@ -286,7 +303,8 @@ def _run_read_doc(args: dict, world: str, sp, layer, deadline: float | None, win
         window_lines[0] = window_lines[0][start_char:]  # 行の途中からの続き（番号は元の行のまま）
     out_lines, actual_end, text_truncated, next_char = _read_doc_page(window_lines, start, start_char, tr_max_bytes)
     docs.add(doc_paths._ocr_origin(doc_id) or doc_id)  # OCR の平文は原本を読んだ資料にする
-    result = {"doc_id": doc_id, "start_line": start, "end_line": actual_end,
+    result = {"doc_id": doc_id, **({"derived_view": derived_view.HUMAN} if human else {}),
+             "start_line": start, "end_line": actual_end,
              "total_lines": total, "text": "\n".join(out_lines)}
     if start_char:
         result["start_char"] = start_char

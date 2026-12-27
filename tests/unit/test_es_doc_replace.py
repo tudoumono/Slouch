@@ -249,11 +249,14 @@ def test_space_running_out_between_sends_stops_and_discards_the_clone(monkeypatc
 
     def chunks():
         for i in range(n):
-            yield chunk("a.md", i + 10)
+            yield chunk("a.md", i + 10, skip=True)
         free["cache"] = _GIB                                # 1 つ目の単位を読み終えた後に空きが減る
         yield chunk("a.md", n + 10)
 
-    patch_env(monkeypatch, tmp_path, es, [])
+    from sherpa import embeddings
+    es.indices[es.first]["meta"].update(embed_provider="p", embed_model="m", dim=3,
+                                        embed_algo=embeddings.EMBEDDING_INPUT_ALGORITHM_ID, quant=embeddings.ES_VECTOR_QUANT)
+    patch_env(monkeypatch, tmp_path, es, [], ec={"provider": "p", "model": "m", "dim": 3})
     monkeypatch.setattr(doc_chunks, "_iter_doc_chunk_records", lambda *a, **k: (chunks(), None))
     _cache_free(monkeypatch, tmp_path, free)
     with pytest.raises(background.LowDiskStop):

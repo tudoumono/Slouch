@@ -24,9 +24,10 @@ class GraphDraft:
     plugin_failures: list = field(default_factory=list)
     unparsed_sources: dict = field(default_factory=dict)
     build_report: dict = field(default_factory=dict)
+    space_unverified: bool = False
 
 
-def _write_draft(s, nodes, edges, world_id: str, plugin_failures, unparsed_sources, build_report, step) -> GraphDraft:
+def _write_draft(s, nodes, edges, world_id: str, plugin_failures, unparsed_sources, build_report, step, *, uri=None) -> GraphDraft:
     """① schema を流す ② 前回の作りかけの世代を消してから、新しい世代を小分けに書く（公開しない）。"""
     nodes_by_label: dict[str, list] = {}
     for n in nodes:
@@ -35,15 +36,24 @@ def _write_draft(s, nodes, edges, world_id: str, plugin_failures, unparsed_sourc
     for e in edges:
         edges_by_type.setdefault(e["type"], []).append(e)
     generation = uuid.uuid4().hex[:16]
+    result = s.run("MATCH (m:SherpaMeta {world_id:$w}) RETURN m.active_generation AS g", w=storage(world_id))
+    active = result.single()
+    check = None
+    space_unverified = False
+    if uri and not (active and active["g"]):
+        from .graph_space import initial_check
+        check = initial_check(uri, result)
+        space_unverified = check is None
     for c in world_neo4j.WORLD_CONSTRAINTS:
+        if check:
+            check()
         s.run(c)
-    active = s.run("MATCH (m:SherpaMeta {world_id:$w}) RETURN m.active_generation AS g", w=storage(world_id)).single()
-    _delete_inactive_generations(s, world_id, keep_generation=active["g"] if active else None)
-    _write_generation(s, world_id, generation, nodes_by_label, edges_by_type, step)
+    _delete_inactive_generations(s, world_id, keep_generation=active["g"] if active else None, check=check)
+    _write_generation(s, world_id, generation, nodes_by_label, edges_by_type, step, check=check)
     return GraphDraft(world_id, generation, active["g"] if active and active["g"] else None,
                       len({n["cid"] for n in nodes}), len({(e["src"], e["type"], e["dst"]) for e in edges}),
                       (len(nodes), len(edges)), list(plugin_failures or []), dict(unparsed_sources or {}),
-                      dict(build_report or {}))
+                      dict(build_report or {}), space_unverified=space_unverified)
 
 
 def _switch_draft(s, draft: GraphDraft, row: ReplaceRow, *, tidy: bool = True) -> tuple[int, int]:
@@ -94,7 +104,7 @@ def _drop_old(s, world_id: str, row: ReplaceRow) -> None:
     replace_rows.after_old_removed(row, world_id, "graph")
 
 
-def _delete_inactive_generations(session, world_id: str, *, keep_generation: str | None) -> int:
+def _delete_inactive_generations(session, world_id: str, *, keep_generation: str | None, check=None) -> int:
     """`keep_generation` 以外の保存世代を小分けに削除する。None は旧形式を残して作りかけだけ消す。"""
     deleted = 0
     while True:
@@ -106,6 +116,8 @@ def _delete_inactive_generations(session, world_id: str, *, keep_generation: str
                 "WITH n LIMIT $lim DETACH DELETE n RETURN count(n) AS c",
                 w=storage(world_id), keep=keep_generation, lim=world_neo4j._NEO4J_BATCH_ROWS,
             ).single()["c"]
+        if check:
+            check()
         count = world_neo4j._write_world(session, _apply)
         deleted += count
         if count < world_neo4j._NEO4J_BATCH_ROWS:
@@ -143,13 +155,15 @@ def edge_cypher_for(etype: str) -> str:
     )
 
 
-def _write_generation(s, world_id: str, generation: str, nodes_by_label: dict, edges_by_type: dict, step) -> None:
+def _write_generation(s, world_id: str, generation: str, nodes_by_label: dict, edges_by_type: dict, step, *, check=None) -> None:
     """新しい世代のノードと辺を `_NEO4J_BATCH_ROWS` 件ずつ別 tx で書く（まだ公開しない）。"""
     loaded = 0
     for label, items in nodes_by_label.items():
         node_cypher = node_cypher_for(label)
         for batch in world_neo4j._batched(items, world_neo4j._NEO4J_BATCH_ROWS):
             rows = [world_neo4j._node_row(n, generation, world_id) for n in batch]
+            if check:
+                check()
             world_neo4j._write_world(s, lambda tx, q=node_cypher, r=rows: tx.run(q, rows=r, world=storage(world_id)))
             loaded += len(batch)
             step.tick(loaded)
@@ -157,6 +171,8 @@ def _write_generation(s, world_id: str, generation: str, nodes_by_label: dict, e
         edge_cypher = edge_cypher_for(etype)
         for batch in world_neo4j._batched(items, world_neo4j._NEO4J_BATCH_ROWS):
             rows = [world_neo4j._edge_row(e, generation) for e in batch]
+            if check:
+                check()
             world_neo4j._write_world(s, lambda tx, q=edge_cypher, r=rows: tx.run(q, rows=r, world=storage(world_id)))
             loaded += len(batch)
             step.tick(loaded)

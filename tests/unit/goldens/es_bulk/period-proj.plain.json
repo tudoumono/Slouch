@@ -72,7 +72,7 @@
       "analyzer_config_sig": "<SIG>",
       "arms_sig": "<SIG>",
       "human_md_sig": "<SIG>",
-      "mapping_version": "15",
+      "mapping_version": "16",
       "source_excluded": true,
       "world_id": "period-proj"
      },
@@ -120,15 +120,21 @@
        "type": "object"
       },
       "logical_record_id": {
+       "doc_values": false,
+       "index": false,
        "type": "keyword"
       },
       "next_chunk_id": {
+       "doc_values": false,
+       "index": false,
        "type": "keyword"
       },
       "parent_id": {
        "type": "keyword"
       },
       "previous_chunk_id": {
+       "doc_values": false,
+       "index": false,
        "type": "keyword"
       },
       "record_identity_values": {
@@ -143,6 +149,8 @@
        "type": "object"
       },
       "row_group_head_chunk_id": {
+       "doc_values": false,
+       "index": false,
        "type": "keyword"
       },
       "row_group_identifier_rows": {
@@ -156,6 +164,8 @@
        "type": "keyword"
       },
       "section_path": {
+       "doc_values": false,
+       "index": false,
        "type": "keyword"
       },
       "text": {
@@ -176,6 +186,7 @@
     },
     "settings": {
      "index": {
+      "codec": "best_compression",
       "refresh_interval": "-1"
      }
     }
@@ -211,7 +222,7 @@
      "doc_count": 2,
      "human_md_sig": "<SIG>",
      "ingest_no": 1,
-     "mapping_version": "15",
+     "mapping_version": "16",
      "settings_sig": "44136fa355b3678a",
      "source_excluded": true,
      "world_id": "period-proj"

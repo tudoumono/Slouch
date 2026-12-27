@@ -12,11 +12,13 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
-from test_embed_keep import _ES, _sent, _vec
+from _embed_es import _ES
+from test_embed_keep import _sent, _vec
 
 from sherpa import (corpus_docs, doc_text, embed_config, embedding_choice, embeddings, es_publish, llm, metering, scope_sel, store,
                     worlds)
 from sherpa.es import base, build, embed_cache, embed_fill, embed_keep, freshness, indices, search
+from sherpa.ingest import background
 from sherpa.parts.read.kb_tools import hit_search
 from sherpa.publication import binding, cache, models, runtime
 from sherpa.publication import state as publication_state
@@ -71,6 +73,16 @@ def env(monkeypatch, tmp_path):
     def es():
         return r.es[binding.current()["slot"]]
 
+    list_runs = store.list_ingest_runs
+
+    def runs(w, *args, **kw):
+        """`bind_run` した回だけ、対応する取り込みの記録があることにする（回復待ちの識別子を製品がこの行から決める）。"""
+        run_id = background.active_run_id()
+        if w != W or run_id is None:
+            return list_runs(w, *args, **kw)
+        return [{"id": run_id, "status": "running", "extraction_snapshot": {}}]
+
+    monkeypatch.setattr(store, "list_ingest_runs", runs)
     monkeypatch.delenv("SHERPA_DISABLE_EMBED", raising=False)
     monkeypatch.setenv("SHERPA_MCP_PATH_RULES", "{}")
     monkeypatch.setenv("SHERPA_DERIVED_DIR", str(tmp_path))

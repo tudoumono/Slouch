@@ -1,9 +1,11 @@
 """派生物の部品で共通に使う、ログ・拡張子の集合・層の場所の解決。"""
 from __future__ import annotations
 
+import errno
 import logging
 from pathlib import Path
 
+from .. import background
 from ..derived_swap import _RETIRED_SUFFIX, _STAGING_SUFFIX  # noqa: F401
 
 
@@ -19,6 +21,15 @@ PDF_EXT = {".pdf"}                                            # PDF はテキス
 # （既定では画像は grep 専用の素ファイル）。
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff"}
 OFFICE_EXT = CONVERTIBLE_EXT | PDF_EXT | set(LEGACY_OFFICE_EXT)   # Office/PDF 一括（未対応含む）
+
+
+def disk_full(exc: OSError) -> bool:
+    return exc.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC))
+
+
+def _stop_if_disk_full(exc: OSError) -> None:
+    if disk_full(exc) and background.in_run():
+        raise background.LowDiskStop(None, background.DISK_SPACE_EXHAUSTED) from exc
 
 
 def _archive_also_root(world: str | None) -> Path | None:

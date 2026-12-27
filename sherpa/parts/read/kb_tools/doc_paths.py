@@ -199,10 +199,36 @@ def _close_quiet_local(f) -> None:
     except OSError:
         pass
 
-def _open_doc_stream(world: str, doc_id: str, sp, layer) -> tuple:
+def _human_doc_path(world: str, doc_id: str, scope_paths, rules, *, layer=None):
+    """doc_id → 人向け MD の `(root, lexical_rel, 実パス)`。読めないものはすべて None（rag・原本へは切り替えない）。
+    根と 1 件ごとの判定（秘匿名・範囲・管理者の除外・照合済みの文書）は `grep_search(derived_view="human")` と同じものを使い、検索で当たるファイルだけを開く。
+    """
+    if not doc_id or doc_id.startswith("/") or "\\" in doc_id or "\x00" in doc_id:
+        return None
+    parts = doc_id.split("/")
+    if ".." in parts or "" in parts or any(scope_infer.is_vcs_dir_name(p) for p in parts[:-1]):
+        return None
+    if layer is not None and not layer_mod.in_layer_code(False, layer):  # 変換した本文は常に資料の層
+        return None
+    roots_spec, _wd, der_rag = grep_tool._prepare_roots(world, None, human=True)
+    lexical_rel = doc_id + ".md"
+    for root, mark in roots_spec:
+        try:
+            rootr = root.resolve()
+            path = rootr / lexical_rel
+            # 解決後の名前が doc_id と違えば、経路上のリンクか別名
+            if grep_tool._resolve_entry(path, rootr, mark, der_rag, scope_paths, rules) == doc_id:
+                return rootr, lexical_rel, path
+        except (OSError, RuntimeError):
+            continue
+    return None
+
+
+def _open_doc_stream(world: str, doc_id: str, sp, layer, *, human: bool = False) -> tuple:
     """`doc_id` を安全に解決し、読み取り用に open 済みのバイナリファイルオブジェクトを返す（`read_around`／`read_doc`／`doc_outline` が共有する土台）。
     範囲・層フィルタと symlink TOCTOU 対策（`_safe_doc_path` の結果を信頼アンカーに、`lexical_rel` を `_open_file_nofollow_walk` で 1 段ずつ open）を 3 ツールで共通にする。
     戻り値 `(f, error)`。成功時 `f` は呼び出し元が close する（ストリーミング走査の間じゅう開いておく）。失敗時 `(None, {"error": ...})`。全文の一括ロードはせず、`grep_tool._CappedStreamReader`／`_logical_lines` で bounded に走査する（`_stream_doc_lines` 参照）。
+    `human` は人向け MD だけを開く（`_human_doc_path`）。
     """
     rules = path_rules.rules_for(world)
     origin = _ocr_origin(doc_id) or doc_id  # OCR の平文は原本の名前で範囲・除外を判定する
@@ -210,9 +236,13 @@ def _open_doc_stream(world: str, doc_id: str, sp, layer) -> tuple:
         return None, path_rules.excluded_result()
     if not scope_mod.in_scope(origin, rules.extend_scope(sp)):  # 範囲外は読まない
         return None, {"error": "指定 doc_id は対象範囲外です"}
-    resolved = _safe_doc_path(world, doc_id, layer=layer)
+    if human:
+        resolved = _human_doc_path(world, doc_id, rules.extend_scope(sp), rules, layer=layer)
+    else:
+        resolved = _safe_doc_path(world, doc_id, layer=layer)
     if resolved is None:
-        return None, {"error": "doc_id が無効、または読み取り対象外です"}
+        return None, {"error": "doc_id が無効、読み取り対象外、または人向けの本文がありません" if human
+                      else "doc_id が無効、または読み取り対象外です"}
     root, lexical_rel, _validated_path = resolved
     rel_parts = Path(lexical_rel).parts
     if not rel_parts:

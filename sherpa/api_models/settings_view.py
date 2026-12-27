@@ -246,11 +246,14 @@ class AdminSettingsView(BaseModel):
     # 埋め込み HTTP の同時送信数。`DepthProfileBaseInfo` と同型
     embed_parallel: DepthProfileBaseInfo
     embed_dim: EmbedDimInfo
+    ollama_embed_dim: int | None
+    infinity_embed_dim: int | None
     embed_provider: EmbedProviderInfo
     # 1 回の要求の待ち時間（秒）と 1 回の件数の上限。`min`/`max` は記入できる範囲
     search_embed_timeout_s: dict[str, float | None]
     embed_request_timeout_s: EmbedRangeInfo
     embed_batch_size: EmbedRangeInfo
+    embed_table_max_rows: EmbedRangeInfo
     # 素の Codex モード（default="standard"）
     codex_mode: CodexModeInfo
     chat_examples: ChatExamplesAdminInfo

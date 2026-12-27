@@ -56,6 +56,16 @@
   },
   {
    "call": "es",
+   "method": "POST",
+   "path": "/sherpa-kb-golden_worker-f6a3dc787c-g<GEN>/_search?scroll=1m"
+  },
+  {
+   "call": "es",
+   "method": "DELETE",
+   "path": "/_search/scroll"
+  },
+  {
+   "call": "es",
    "method": "PUT",
    "path": "/sherpa-kb-golden_worker-f6a3dc787c-g<GEN>/_settings"
   },

@@ -93,21 +93,21 @@ def test_reused_walk_gives_the_same_outputs_as_walking_again(monkeypatch, tmp_pa
     """列挙の使い回しは、ライブの歩き直しと同じ台帳・グラフ・集計・派生物を作る。"""
     results = []
     for name, reuse in (("walk_again", False), ("reuse", True)):
-        _stub_with_real_downstream(monkeypatch, tmp_path / name)
-        if not reuse:
-            monkeypatch.setattr(scope_infer, "reuse_walk", lambda snapshot: None)
-        out = _capture_outputs(monkeypatch)
-        (tmp_path / name / "wd" / "sub" / "deep").mkdir()
-        (tmp_path / name / "wd" / "sub" / "deep" / "d.txt").write_text("deep", encoding="utf-8")
+        with monkeypatch.context() as patch:   # 反復の差し替えだけを戻し、共通の `_offline_rows` は残す（外すと実 DB に行が残る）
+            _stub_with_real_downstream(patch, tmp_path / name)
+            if not reuse:
+                patch.setattr(scope_infer, "reuse_walk", lambda snapshot: None)
+            out = _capture_outputs(patch)
+            (tmp_path / name / "wd" / "sub" / "deep").mkdir()
+            (tmp_path / name / "wd" / "sub" / "deep" / "d.txt").write_text("deep", encoding="utf-8")
 
-        res = change_sync.sync("w", reflect=True)
+            res = change_sync.sync("w", reflect=True)
 
-        assert res["status"] in ("auto_published", "auto_published_with_flags"), res
-        out["rows"] = [{**r, "md_path": (r["md_path"] or "").replace(str(tmp_path / name), "")} for r in out["rows"]]
-        out["md"] = {k: v for k, v in _tree_text(tmp_path / name / "derived" / "md").items() if k != ".world_sig"}   # 署名は原本の更新時刻から決まる
-        out["rag"] = _tree_text(tmp_path / name / "derived" / "rag")
-        results.append(out)
-        monkeypatch.undo()
+            assert res["status"] in ("auto_published", "auto_published_with_flags"), res
+            out["rows"] = [{**r, "md_path": (r["md_path"] or "").replace(str(tmp_path / name), "")} for r in out["rows"]]
+            out["md"] = {k: v for k, v in _tree_text(tmp_path / name / "derived" / "md").items() if k != ".world_sig"}   # 署名は原本の更新時刻から決まる
+            out["rag"] = _tree_text(tmp_path / name / "derived" / "rag")
+            results.append(out)
 
     walk_again, reused = results
     assert len(reused["rows"]) == 4 and reused["scan_report"]["scanned"] == 4

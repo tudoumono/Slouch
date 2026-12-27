@@ -25,7 +25,8 @@ _TRACKED = (_KEY, _TEMPLATES, infinity_connections.ASSIGNMENTS_KEY, model_catalo
             ops_approval.MODEL_KEY, ops_approval.APPROVAL_KEY, chat_methods.DEFAULT_KEY,
             "arms_enabled", "cloud_connection_removed", chat_methods.ORDER_KEY,
             "model_catalog", "ollama_url", "ollama_embed_url", "embed_provider", "codex_default_model_provider", "cloud_provider", "openai_endpoint_kind", "openai_base_url",
-            "openai_auth_header", "openai_api_version", "vlm", "codex_image_input", "embed_dim")
+            "openai_auth_header", "openai_api_version", "vlm", "codex_image_input", "embed_dim",
+            "ollama_embed_dim", "infinity_embed_dim")
 
 
 class Model(BaseModel, extra="forbid"):

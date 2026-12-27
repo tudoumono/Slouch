@@ -408,7 +408,22 @@ class PaddleProcessSupervisor:
 
     def _write_input(self, image_bytes: bytes, media_type: str) -> Path:
         path = self._work_dir / f"{uuid.uuid4().hex}{_paddle_input_suffix(media_type)}"
-        path.write_bytes(image_bytes)
+        created = None
+        try:
+            with path.open("xb") as stream:
+                created = os.fstat(stream.fileno())
+                stream.write(image_bytes)
+        except OSError:
+            # 同じ名前で置き換えられた別の入力や、子の作業ファイルは消さない。
+            if created is not None:
+                try:
+                    if os.path.samestat(created, path.lstat()):
+                        path.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    _log.warning("OCR の未完の入力ファイルを削除できませんでした")
+            raise
         return path
 
     def _exit_error(self, oom_before: int | None) -> OCRWorkerError:

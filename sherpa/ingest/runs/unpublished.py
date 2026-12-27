@@ -27,6 +27,9 @@ def build_indexes(rs, write_graph, build_es) -> dict | None:
                 failure = graph_job.result()
         else:
             failure = graph_job.result()
+    if isinstance(failure, background.LowDiskStop):
+        return rs.record("failed", interrupted=True, extra_flags=_office_flags(rs.drep), drep=rs.drep,
+                         stop=stop or background.stop_record(failure))
     if stop is not None or background.stop_requested():
         if failure is not None:
             return graph_failed(rs, failure, interrupted=True, stop=stop)

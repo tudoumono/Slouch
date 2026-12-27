@@ -60,7 +60,8 @@ restore_space_compare() {
       if ($3 == "") { unknown = unknown sprintf("  %s: 要る %s ／ 空きは分かりません\n", $1, human($2)); nunk++; next }
       key = $4
       if (!(key in need)) { order[++n] = key; label[key] = $1 } else { label[key] = label[key] "・" $1 }
-      need[key] += $2; avail[key] = $3
+      need[key] += $2
+      if (!(key in avail) || $3 + 0 < avail[key] + 0) avail[key] = $3
     }
     END {
       for (i = 1; i <= n; i++) {
