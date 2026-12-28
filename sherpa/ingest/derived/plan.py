@@ -51,6 +51,9 @@ def _log_expected_failure(code: str, rel: str, detail: dict | None = None) -> No
                      cap // mib if isinstance(cap, int) else "-", measured // mib if isinstance(measured, int) else "-", rel)
     elif code == "legacy_conversion_timeout":
         base._log.warning("旧形式の変換が時間切れになりました（資料名だけが検索に出ます）: %s", rel)
+    elif code == "pdf_extraction_timeout":
+        base._log.warning("PDF の読み取りが時間切れになったため、この資料の処理を止めました（上限 %s 秒・資料名だけが検索に出ます）: %s",
+                     d.get("timeout_sec"), rel)
     elif code == "memory_exceeded":
         base._log.warning("旧形式の変換がメモリの上限を超えました（資料名だけが検索に出ます・原本が変わるまでやり直しません）: %s", rel)
     elif code == "legacy_conversion_failed":
@@ -180,8 +183,9 @@ def _prefetch_jobs(targets, *, candidate, conv, enabled, cache_hit, content_key=
     `precheck_memo` を渡すと、本体ループが使い回せるよう `{rel: (原本の stat, 入口ガードの判定)}` を入れる（本体ループは stat が同じときだけ使う）。
     `assets_root` を渡すと、VLM の補足観測が起きない（xlsx は Office 表示補完も無効）ファイルは子で描画まで行う（`Job.render`）。判定はここで 1 回だけ。
     """
-    from .. import office_native_display
+    from .. import background, office_native_display, pdf_bound
     from ..md_prefetch import PREFETCH_ARMS, Job
+    from . import pdf_md
     prefetchable = base.CONVERTIBLE_EXT | base.PDF_EXT
     render_ok = assets_root is not None and not _vlm_observation_possible()
     native_display = office_native_display.config().enabled if render_ok else True
@@ -197,6 +201,9 @@ def _prefetch_jobs(targets, *, candidate, conv, enabled, cache_hit, content_key=
     jobs = []
     with contextlib.ExitStack() as stack:
         pool = stack.enter_context(ThreadPoolExecutor(max_workers=threads)) if threads > 1 else None
+        pdf_child = pdf_bound.PdfChild() if background.in_run() else None    # プロセスは最初に使うときに起動する
+        if pdf_child is not None:
+            stack.callback(pdf_child.close)
         for i in range(0, len(cands), _PLAN_CHUNK):
             chunk = cands[i:i + _PLAN_CHUNK]
             for (rp, rel, ext), (ok, memo, size) in zip(
@@ -207,13 +214,20 @@ def _prefetch_jobs(targets, *, candidate, conv, enabled, cache_hit, content_key=
                 if not ok:
                     continue
                 try:
+                    if ext == ".pdf" and pdf_child is not None:
+                        pdf_md.decide_quality(rp, pdf_child)
                     arm = convert._select_arm(rp, enabled)
+                except pdf_bound.PdfTimeout:
+                    if memo is not None and precheck_memo is not None:   # 本体ループは抽出をやり直さず、時間切れの知らせを出す
+                        precheck_memo[rel] = (memo[0], ("guard", "pdf_extraction_timeout", None), key)
+                    continue
                 except Exception:
                     continue                              # 判定の失敗は本体ループが同じ判定で扱う
                 if arm is not None and arm.name in PREFETCH_ARMS:
                     render = render_ok and not (ext == ".xlsx" and native_display)
+                    in_child = render or (ext == ".pdf" and assets_root is not None)   # PDF の素材は描画しないときも子で取り出す
                     jobs.append(Job(
                         rel=rel, path=str(rp), arm_name=arm.name, ext=ext, render=render,
-                        assets_dir=str(assets_root / (rel + ".assets")) if render else None, size=size,
+                        assets_dir=str(assets_root / (rel + ".assets")) if in_child else None, size=size,
                         content_key=f"{ext}\0{key}" if key is not None else None))
     return jobs

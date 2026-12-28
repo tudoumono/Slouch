@@ -174,6 +174,7 @@ const createElement = () => ({setAttribute(){},removeAttribute(){},append(messag
 let timer = false;
 const Sherpa = {
   $:element, esc:String, progressHTML:({label})=>label, beginLoading:()=>()=>{}, visibilityInterval:()=>{timer=true},
+  fmtDateTime:iso=>Number.isNaN(Date.parse(iso))?'':iso,
   async api(method,url,data,opts) {
     assert.equal(opts.timeoutMs,url==='/admin/health'?70000:15000);
     if(url==='/auth/me')return {role:'user'};

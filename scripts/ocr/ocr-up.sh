@@ -3,12 +3,25 @@
 #
 # **前提が揃っていなくても起動を止めない。** 何が足りないかを表示して、そのまま先へ進む。
 # OCR は取り込みや検索の必須部品ではなく、揃っていなければ「読み取り結果が出ない」だけだから。
+#
+# `--activate-registered` は取り込みワーカー専用。見本だけを読んでいる稼働中のワーカーを、登録された 1 つの
+# 資料フォルダへ切り替える。条件が揃わなければ何も変えずに非 0 で止める。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 
-skip() { echo "  OCR（画像内文字の読み取り）は起動しません: $1"; exit 0; }
+_ocr_activate=""
+if [ "${1:-}" = --activate-registered ]; then _ocr_activate=1; fi
+
+skip() {
+  if [ -n "$_ocr_activate" ]; then
+    echo "  【失敗】OCR を登録された資料フォルダへ切り替えません: $1" >&2
+    exit 1
+  fi
+  echo "  OCR（画像内文字の読み取り）は起動しません: $1"
+  exit 0
+}
 
 # .env の設定を読む（読み方は scripts/lib/run-common.sh に一本化: 明示指定 ＞ .env ＞ 既定）。
 # shellcheck source=scripts/lib/run-common.sh
@@ -31,7 +44,38 @@ if [ -x "$ROOT/.venv/bin/python" ]; then _ocr_python="$ROOT/.venv/bin/python"; f
 
 # 登録が 0 件のときだけ、原本の代わりに同梱見本を読み取り専用で渡す。
 export SHERPA_OCR_SAMPLES_ONLY=0
-if [ -z "${SHERPA_OCR_WORLD_ROOT:-}" ]; then
+if [ -n "$_ocr_activate" ]; then
+  [ -z "${SHERPA_OCR_WORLD_ROOT:-}" ] || skip "SHERPA_OCR_WORLD_ROOT が明示されています"
+  # 取り込み側が見た登録と、ここで DB から読み直した登録が同じことを確かめる。.env からは補わない。
+  [ -n "${SHERPA_OCR_EXPECTED_ROOT_SHA256:-}" ] || skip "SHERPA_OCR_EXPECTED_ROOT_SHA256 が渡されていません"
+  # DB の例外は接続情報を含み得るので、型名だけを出す。
+  if ! SHERPA_OCR_WORLD_ROOT="$("$_ocr_python" - <<'PYTHON'
+import hashlib
+import os
+import sys
+
+try:
+    from sherpa import store
+    rows = store.list_worlds_db()
+except Exception as exc:
+    sys.exit(f"  資料フォルダの登録情報を読めません: {type(exc).__name__}")
+if len(rows) != 1:
+    sys.exit(f"  資料フォルダの登録が 1 件ではありません: {len(rows)} 件")
+path = rows[0]["root_path"]
+if not isinstance(path, str) or not path.startswith("/") or path.startswith("//") or path == "/":
+    sys.exit("  資料フォルダのパスが絶対パスではないか、ルートを指しています。")
+if any(c in "$:\\" or ord(c) < 32 or ord(c) == 127 for c in path):
+    sys.exit("  資料フォルダのパスに compose で変形する文字があります。")
+if not os.path.isdir(path) or os.path.realpath(path) != path:
+    sys.exit("  資料フォルダが実在しないか、symlink または正規化されていないパスです。")
+if hashlib.sha256(os.fsencode(path)).hexdigest() != os.environ["SHERPA_OCR_EXPECTED_ROOT_SHA256"]:
+    sys.exit("  資料フォルダの登録が、取り込み側の確認したものと一致しません。")
+print(path)
+PYTHON
+)"; then
+    skip "登録された資料フォルダを確認できません"
+  fi
+elif [ -z "${SHERPA_OCR_WORLD_ROOT:-}" ]; then
   if ! SHERPA_OCR_WORLD_ROOT="$("$_ocr_python" - <<'PYTHON' 2>/dev/null
 from pathlib import Path
 from sherpa import store
@@ -54,7 +98,7 @@ PYTHON
   if [ -z "$SHERPA_OCR_WORLD_ROOT" ]; then
     SHERPA_OCR_WORLD_ROOT="$ROOT/sherpa/ingest/ocr_samples"
     export SHERPA_OCR_SAMPLES_ONLY=1
-    echo "  資料フォルダが未登録のため、OCR は見本だけを読み取ります。登録後は make up を実行してください。"
+    echo "  資料フォルダが未登録のため、OCR は見本だけを読み取ります。資料フォルダを 1 つ登録すると、自動でその資料の読み取りに切り替わります。"
   fi
 fi
 if [ ! -d "$SHERPA_OCR_WORLD_ROOT" ]; then
@@ -70,16 +114,36 @@ mkdir -p "${SHERPA_OBSERVATION_DIR:-$ROOT/data/observations}"
 . "$ROOT/scripts/lib/mem_budget.sh"
 mem_budget_load_env
 mem_budget_apply
-OCR_WORKERS="${SHERPA_OCR_WORKERS_RESOLVED:-1}"
-case "$OCR_WORKERS" in ""|*[!0-9]*|0) OCR_WORKERS=1 ;; esac
-_ocr_want_workers="${SHERPA_OCR_WORKERS:-1}"
-if [ "$(_mb_norm "$_ocr_want_workers")" = auto ]; then
-  _ocr_auto_note="（自動）"
-elif [ "$_ocr_want_workers" -gt "$OCR_WORKERS" ] 2>/dev/null; then
-  echo "  OCR ワーカーは ${_ocr_want_workers} 本の希望をメモリか CPU が足りないため ${OCR_WORKERS} 本に減らします（make status で割り振りを確認できます。メモリを増やすか SHERPA_OCR_MEMORY_LIMIT を小さくするか、CPU を増やすか SHERPA_OCR_CPUS を小さくしてください）"
+export COMPOSE_FILE="$ROOT/docker-compose.yml:$ROOT/docker/ocr/compose.version.yml"
+if [ -n "$_ocr_activate" ]; then
+  # 対象は、このチェックアウトから起動し、見本だけを読んでいる稼働中のワーカーに限る。環境変数は照合の結果だけを受け取る。
+  sherpa_project || skip "compose のプロジェクトを確認できません"
+  _ocr_ids="$(sherpa_compose --profile ocr ps -q ocr-worker)" || skip "稼働中の OCR ワーカーを確認できません"
+  OCR_WORKERS=0
+  for _cid in $_ocr_ids; do
+    _ocr_state="$(docker inspect --type container -f '{{.State.Running}}|{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{range .Config.Env}}{{if eq . "SHERPA_OCR_SAMPLES_ONLY=1"}}1{{end}}{{end}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$_cid")" \
+      || skip "OCR ワーカーのコンテナを確認できません"
+    _ocr_dir="${_ocr_state#"true|$SHERPA_PROJECT|ocr-worker|1|"}"
+    [ "$_ocr_state" = "true|$SHERPA_PROJECT|ocr-worker|1|$_ocr_dir" ] || skip "見本だけを読んでいる稼働中の OCR ワーカーではありません"
+    # symlink 経由で起動した同じ木は通すため、文字列ではなく実体で比べる。相対パスは今の場所に化けるので認めない。
+    case "$_ocr_dir" in /*) ;; *) skip "OCR ワーカーの起動元のフォルダを確認できません" ;; esac
+    [ "$_ocr_dir" -ef "$ROOT" ] || skip "OCR ワーカーは別のフォルダのアプリから起動されています"
+    OCR_WORKERS=$((OCR_WORKERS + 1))
+  done
+  [ "$OCR_WORKERS" -gt 0 ] || skip "稼働中の OCR ワーカーがありません"
+  echo "  OCR ワーカー ${OCR_WORKERS} 本を、見本から登録された資料フォルダへ切り替えます..."
+else
+  OCR_WORKERS="${SHERPA_OCR_WORKERS_RESOLVED:-1}"
+  case "$OCR_WORKERS" in ""|*[!0-9]*|0) OCR_WORKERS=1 ;; esac
+  _ocr_want_workers="${SHERPA_OCR_WORKERS:-1}"
+  if [ "$(_mb_norm "$_ocr_want_workers")" = auto ]; then
+    _ocr_auto_note="（自動）"
+  elif [ "$_ocr_want_workers" -gt "$OCR_WORKERS" ] 2>/dev/null; then
+    echo "  OCR ワーカーは ${_ocr_want_workers} 本の希望をメモリか CPU が足りないため ${OCR_WORKERS} 本に減らします（make status で割り振りを確認できます。メモリを増やすか SHERPA_OCR_MEMORY_LIMIT を小さくするか、CPU を増やすか SHERPA_OCR_CPUS を小さくしてください）"
+  fi
+  echo "  OCR（画像内文字の読み取り）ワーカーを ${OCR_WORKERS} 本${_ocr_auto_note:-}で起動します..."
 fi
 
-echo "  OCR（画像内文字の読み取り）ワーカーを ${OCR_WORKERS} 本${_ocr_auto_note:-}で起動します..."
 # コンテナに渡すコードの版（VERSION ＋ git のコミット・コミットが取れなければ VERSION のみ）。
 SHERPA_APP_VERSION="$(tr -d '[:space:]' < "$ROOT/VERSION" 2>/dev/null || echo unknown)"
 _ocr_commit="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || true)"
@@ -89,14 +153,16 @@ export SHERPA_APP_VERSION
 
 _ocr_image=sherpa/ocr-worker:paddleocr-3.7.0-cpu
 export SHERPA_OCR_RUNTIME_IMAGE="$_ocr_image"
-export COMPOSE_FILE="$ROOT/docker-compose.yml:$ROOT/docker/ocr/compose.version.yml"
 _ocr_want=linux/amd64
 _ocr_runtime="$ROOT/scripts/ocr/ocr_runtime.py"
 SHERPA_OCR_CODE_DIGEST="$("$_ocr_python" "$_ocr_runtime" digest)"
 export SHERPA_OCR_CODE_DIGEST
 
 # 既存の配布イメージには起動時のコードを焼き込まない。
-if ! _p="$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$_ocr_image" 2>/dev/null)"; then
+if [ -n "$_ocr_activate" ]; then
+  _p="$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$_ocr_image")" || skip "OCR のイメージを確認できません"
+  [ "$_p" = "$_ocr_want" ] || skip "OCR のイメージが ${_ocr_want#*/} ではありません"
+elif ! _p="$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$_ocr_image" 2>/dev/null)"; then
   echo "  OCR ワーカーのイメージを作ります（初回のみ・数分かかります）..."
   sherpa_compose --profile ocr build ocr-worker
 elif [ -z "$_p" ]; then
@@ -135,7 +201,7 @@ elif [ "$_p" != "$_ocr_want" ]; then
 fi
 
 SHERPA_OCR_RUNTIME_IMAGE="$("$_ocr_python" "$_ocr_runtime" image)"
-if ! sherpa_compose --profile ocr up -d --no-build --pull never --scale ocr-worker="$OCR_WORKERS" ocr-worker; then
+if ! sherpa_compose --profile ocr up -d ${_ocr_activate:+--no-deps} --no-build --pull never --scale ocr-worker="$OCR_WORKERS" ocr-worker; then
   echo "  【失敗】OCR ワーカーのコード更新に失敗しました。コードの読み取り権限と Docker の状態を確認してください。" >&2
   exit 1
 fi

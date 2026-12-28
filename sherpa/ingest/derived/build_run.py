@@ -86,6 +86,8 @@ class _BuildRun:
     processed_candidates: int = 0
     prefetch: object | None = None
     legacy_prefetch: object | None = None
+    pdf_child: object | None = None             # 先読みに出さない PDF を抽出する子（`build_pdf`）
+    pdf_timeout_hashes: set[str] = field(default_factory=set)   # この回で時間切れになった PDF の内容ハッシュ（保存しない）
 
     def report(self) -> dict:
         """呼び出し側へ返す報告（`_empty_report()` の形に、この回の数え上げを入れる）。"""
@@ -148,6 +150,8 @@ class _FileState:
     arm_name: str | None = None
     result: object | None = None
     doc_present: bool = False
+    timed_out: bool = False                     # PDF の抽出が時間切れになったら True
+    pdf_encrypted: bool | None = None           # 子が確かめた PDF の暗号化（None＝未確認）
 
 
 def _conv_cache_rep_snapshot(run: _BuildRun) -> dict:

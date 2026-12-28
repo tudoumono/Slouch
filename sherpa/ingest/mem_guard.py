@@ -81,15 +81,19 @@ def available_bytes() -> int | None:
     return None
 
 
-def _budget_number(*keys: str) -> tuple[str, float] | None:
-    """`RUN_DIR/mem_budget.json` の `keys` のうち、最初に正の数が入っている項目の `(名前, 値)`。無い・読めない・不正は None。"""
+def _budget_data() -> dict:
+    """`RUN_DIR/mem_budget.json` の中身。無い・読めない・不正は空。"""
     from .. import log_setup
     try:
         data = json.loads((log_setup.run_dir() / _BUDGET_FILE).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict):
-        return None
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _budget_number(*keys: str) -> tuple[str, float] | None:
+    """`RUN_DIR/mem_budget.json` の `keys` のうち、最初に正の数が入っている項目の `(名前, 値)`。無い・読めない・不正は None。"""
+    data = _budget_data()
     for key in keys:
         v = data.get(key)
         if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
@@ -106,8 +110,17 @@ def _budget_bytes() -> int | None:
     return max(_BUDGET_MIN, int(v * (1 if key == "libreoffice_bytes" else _MB)))
 
 
+def soffice_limit_raised() -> bool:
+    """割り振りが、指定値で soffice 1 本の上限を自動の値より増やしたか（`libreoffice_raised`）。"""
+    return _budget_data().get("libreoffice_raised") is True
+
+
 def soffice_workers_budget() -> int | None:
-    """割り振りで同時に立ててよい soffice の本数（`libreoffice_workers`）。記録が無い・読めないときは None（本数で縛らない）。"""
+    """割り振りで先変換が同時に立ててよい soffice の本数（`libreoffice_workers`）。記録が無い・読めないときは None（本数で縛らない）。
+    0（先変換しない）は、1 本の上限を増やした割り振りのときだけ有効。"""
+    data = _budget_data()
+    if data.get("libreoffice_raised") is True and data.get("libreoffice_workers") == 0:
+        return 0
     found = _budget_number("libreoffice_workers")
     return max(1, int(found[1])) if found is not None else None
 
@@ -119,14 +132,17 @@ def soffice_batch_bytes() -> int:
 
 
 def soffice_limit_bytes() -> int | None:
-    """soffice 1 本のメモリの上限（バイト）。割り当ての記録があればそれ、無ければ全体の 15%（3GB〜4GB）。全体が分からなければ None（上限なし）。"""
+    """soffice 1 本のメモリの上限（バイト）。割り当ての記録があればそれ、無ければ全体の 15%（3GB〜4GB）。全体が分からなければ None（上限なし）。
+    割り当てが 0 でも指定値（`libreoffice_wanted_mb`）があれば、それを超えない。"""
     budget = _budget_bytes()
     if budget is not None:
         return budget
     total = total_bytes()
     if not total:
         return None
-    return max(_LIMIT_MIN, min(_LIMIT_MAX, int(total * _LIMIT_FRACTION)))
+    limit = max(_LIMIT_MIN, min(_LIMIT_MAX, int(total * _LIMIT_FRACTION)))
+    wanted = _budget_number("libreoffice_wanted_mb")
+    return limit if wanted is None else min(limit, max(_BUDGET_MIN, int(wanted[1] * _MB)))
 
 
 def limit_supported() -> bool:

@@ -179,11 +179,26 @@ def _pdf_quality_and_avg(p) -> tuple[str, float]:
             min_chars = _PDF_TEXT_MIN_CHARS
             quality = "sparse" if (min_chars > 0 and avg < min_chars) else "good"
             result = (quality, avg)
-    if key is not None:
-        if len(_PDF_QUALITY_CACHE) >= _PDF_QUALITY_CACHE_MAX:
-            _PDF_QUALITY_CACHE.clear()                        # 上限超過は全消し
-        _PDF_QUALITY_CACHE[key] = result
+    remember_quality(key, result)
     return result
+
+
+def remember_quality(key: tuple[str, int, int] | None, result: tuple[str, float]) -> None:
+    if key is None:
+        return
+    if len(_PDF_QUALITY_CACHE) >= _PDF_QUALITY_CACHE_MAX:
+        _PDF_QUALITY_CACHE.clear()                            # 上限超過は全消し
+    _PDF_QUALITY_CACHE[key] = result
+
+
+def decide_quality(p: Path, child) -> None:
+    """担当アームの判定に文字の層の抽出が要るとき、時間上限つきの子（`pdf_bound.PdfChild`）で先に済ませる。"""
+    from .. import arms as _arms
+    if not arms_state._vision_pdf_ready(set(_arms.enabled_arm_names())):
+        return
+    key = _pdf_quality_cache_key(p)
+    if key is not None and key not in _PDF_QUALITY_CACHE:
+        remember_quality(key, child.quality(p))
 
 
 def pdf_text_quality(p) -> str:

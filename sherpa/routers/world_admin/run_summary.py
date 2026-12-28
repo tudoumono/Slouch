@@ -142,7 +142,9 @@ def _run_state(wid: str) -> dict:
     for _r in ("plugin_failed", "rebind_failed_rolled_back", "rebind_rollback_failed"):
         if _r not in warns and _r in flag_counts["always_shown"]:
             warns.append(_r)   # 切り詰めの外にあっても取り込み画面の注意に必ず出す（参照先の変更の結果も同じ）
-    failed_list.seed_failed_docs_once(wid)   # 失敗の一覧の導入前に取り込んだ資料フォルダは、初回だけ派生から集めて入れる
+    last_status = (last or {}).get("status")
+    if last_status not in ("queued", "extracting"):   # 取り込みの待ち・実行中は排他を取り合わず、終わった後の読み出しに譲る
+        failed_list.seed_failed_docs_once(wid)   # 失敗の一覧の導入前に取り込んだ資料フォルダは、初回だけ派生から集めて入れる
     failed_files = failed_list.failed_files_from_table(wid, snap.get("failed_files"))   # 失敗の一覧は表から読む（変化の無い更新で消えない）
     partial = snap.get("partial_extraction_suspected")
     office_md_stage, es_stage, neo4j_stage = snap.get("office_md"), snap.get("es"), snap.get("neo4j")
@@ -176,7 +178,6 @@ def _run_state(wid: str) -> dict:
         if isinstance(pub_es, dict) and pub_es.get("available") is True and not pub_es.get("error"):
             es_chunks = es_index_chunks(pub_es)
     # 実行中（`status` が `queued`／`extracting`）の run だけ進捗を載せる。`extracting` は `reflect=False`（staging・テスト専用経路）の成功時終端状態でもあるため、`progress` 自体の有無で最終判定する。
-    last_status = (last or {}).get("status")
     running_progress = (last or {}).get("progress") if last_status in ("queued", "extracting") else None
     running_progress = running_progress if isinstance(running_progress, dict) else None
     # 実行中・待機中の run は失敗の理由を持たない。直前の終端 run が失敗なら、今の run が正常に終わるまでその理由を出し続ける。

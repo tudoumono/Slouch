@@ -61,8 +61,12 @@ async function reloadStatusSection(_preferredWorldId) {
     loadInfinityStatus($('version').value);   // 一覧は読まないが、監視の対象は今のフォルダへ切り替える
     return;
   }
-  await load();
+  await loadPreviewInOrder();
 }
+
+// `load` は応答の新旧を見分けない。受付直後の読み込みが完了後の読み込みを古い件数で上書きしないよう、前の分が終わってから始める。
+let _previewTurn = Promise.resolve();
+function loadPreviewInOrder() { return _previewTurn = _previewTurn.then(load, load); }
 
 document.getElementById('tabarea').addEventListener('click', event => {
   const tab = event.target.closest('[data-tab]')?.dataset.tab;
@@ -71,15 +75,19 @@ document.getElementById('tabarea').addEventListener('click', event => {
 
 // ---- 上段一覧＋下段セレクタの同時再同期（fetchWorldsShared() を共有＝/worlds 取得は1回） ----
 // 取り込みに関する注意は、状態ごとの結果と合わせて画面上部の1か所へまとめる。
+let _workerBannerBusy = false;                 // 応答が遅いとき、定期の呼び出しで要求を重ねない
 async function loadWorkerBanner() {
-  if (_accessLost) return;
+  if (_accessLost || _workerBannerBusy) return;
+  _workerBannerBusy = true;
   try {
-    const w = await api('GET', '/ingest/workers');
+    const w = await api('GET', '/ingest/workers', undefined, { timeoutMs: 15000 });
     if (_accessLost) return;
     _workerAlerts = [w.message, w.ocr_message].filter(Boolean);
   } catch (e) {
     if (isAccessError(e)) { loseAccess(); return; }
     _workerAlerts = [];
+  } finally {
+    _workerBannerBusy = false;
   }
   renderNoticeCenter();
 }

@@ -12,7 +12,7 @@ from pathlib import Path
 import psycopg
 
 from . import check_steps as steps
-from . import app_version, log_setup, worlds
+from . import app_version, log_setup, ocr_activation_notice, worlds
 from .ingest import ocr_engine, ocr_switch, worker_status
 from .store import chat_runs, ocr_jobs, workers
 
@@ -29,7 +29,8 @@ def ocr_state(enabled: bool, summary: dict) -> tuple[str, str]:
     if summary.get("unavailable_reason") == "schema_not_ready":
         return "incomplete", "心拍の記録を取得できません"
     if summary.get("unavailable_reason") == "samples_only":
-        return "ok", "見本専用。資料登録後に make up を実行してください"
+        notice = ocr_activation_notice.samples_only_notice()
+        return notice.status, notice.message
     if not summary.get("available"):
         return "ng", "15分以内の応答なし" if not summary.get("workers") else "使用可能なモデルがありません"
     states = []

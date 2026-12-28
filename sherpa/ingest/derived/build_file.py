@@ -9,7 +9,7 @@ from ... import json_io
 from .. import background
 from ..derived_swap import _proc_rss_gib
 from . import base, guards, arms_state, sigs, human_refresh, evidence_build, ocr_routes, conv_cache, plan, refresh, convert, pdf_md
-from . import build_run, build_cache, build_notices, build_evidence
+from . import build_run, build_cache, build_notices, build_evidence, build_pdf
 
 
 def _check_derived_space(run: build_run._BuildRun) -> None:
@@ -108,6 +108,9 @@ def _convert_file(run: build_run._BuildRun, fs: build_run._FileState) -> None:
     if fs.ext in base.RASTER_EVIDENCE_EXT:
         _publish_raster(run, fs)
         return
+    if fs.ext == ".pdf" and build_pdf.same_content_timed_out(run, fs):
+        build_pdf.publish_timeout(run, fs)
+        return
 
     fs.conv_path, fs.extra_notes = fs.rp, []
     fs.legacy_conversion = None
@@ -115,6 +118,9 @@ def _convert_file(run: build_run._BuildRun, fs: build_run._FileState) -> None:
         if not _legacy_preconvert(run, fs):
             return
     _run_arm(run, fs)
+    if fs.timed_out:
+        build_pdf.publish_timeout(run, fs)
+        return
     if fs.result is None or fs.result.md is None:
         _publish_conversion_failure(run, fs)
         return
@@ -169,6 +175,9 @@ def _publish_guard_notice(run: build_run._BuildRun, fs: build_run._FileState, gu
     """入口の上限で変換前に諦めた原本の知らせを出す（パスワード付きは前回の知らせを使い回す）。"""
     rp, rel = fs.rp, fs.rel
     # 変換前に諦める＝openpyxl/pypdf 等のフルロードを一切発生させない
+    if guard_code == build_pdf.TIMEOUT_REASON:                # 先読みの計画で文字の層の確認が時間切れになった
+        build_pdf.publish_timeout(run, fs)
+        return
     if guard_code == "password_protected":
         if build_notices._restore_password_notice(run, rp, rel):
             fs.done_label = "完了（キャッシュ復元）"
@@ -346,12 +355,28 @@ def _run_arm(run: build_run._BuildRun, fs: build_run._FileState) -> None:
         run.actual_conversion_ms += pre.elapsed_ms
         if result is not None and result.md is not None:
             run.prefetch_converted += 1
+        fs.timed_out = pre.timed_out
+        if fs.ext == ".pdf":
+            build_pdf.adopt(fs, pre)
+    elif fs.ext == ".pdf" and background.in_run():        # 取り込みワーカーでは PDF を親で読まない
+        direct_started = time.monotonic()
+        try:
+            build_pdf.run_arm(run, fs)
+        finally:
+            run.actual_conversion_ms += (time.monotonic() - direct_started) * 1000
+        return
     else:
         direct_started = time.monotonic()
         arm_name, result = convert._convert_with_arms(fs.conv_path, run.enabled)  # 最初に受理したアーム 1 本
         run.actual_conversion_ms += (time.monotonic() - direct_started) * 1000
         doc_present = result is not None and result.document is not None
     fs.pre, fs.arm_name, fs.result, fs.doc_present = pre, arm_name, result, doc_present
+
+
+def _claim_assets(run: build_run._BuildRun, fs: build_run._FileState) -> None:
+    """先読みの子が書いた素材を使うと伝える（伝えなければ先読みの終了時に消える）。"""
+    if run.prefetch is not None and fs.pre is not None and (fs.pre.rendered is not None or fs.pre.assets_ready):
+        run.prefetch.claim(fs.rel)
 
 
 def _publish_conversion_failure(run: build_run._BuildRun, fs: build_run._FileState) -> None:
@@ -374,14 +399,15 @@ def _publish_conversion_failure(run: build_run._BuildRun, fs: build_run._FileSta
     if ext in base.EVIDENCE_EXT and evidence_build._evidence_arm_selected(ext, arm_name):
         pre = fs.pre                         # 文字の層が無い PDF は、先読みの子が Evidence・描画まで済ませている
         prerendered = pre.rendered if pre is not None else None
-        if prerendered is not None:
-            run.prefetch.claim(rel)
+        _claim_assets(run, fs)
         notice_md = build_evidence._generate_evidence(
-            run, rp, rel, precomputed_evidence=pre.evidence if pre is not None else None, prerendered=prerendered)
+            run, rp, rel, precomputed_evidence=pre.evidence if pre is not None else None, prerendered=prerendered,
+            precomputed_error=pre.evidence_error if pre is not None else None,
+            assets_ready=pre is not None and pre.assets_ready)
         if rel in run.source_failure_notices and notice_md is not None:
             _publish_parse_failure_notice(run, fs, notice_md)
         elif (notice_md is not None and ext == ".pdf" and arm_name == "pdf_text"
-              and pdf_md.pdf_text_quality(rp) == "empty" and not pdf_md._pdf_is_encrypted(rp)):
+              and pdf_md.pdf_text_quality(rp) == "empty" and not build_pdf.is_encrypted(fs)):
             if _publish_scan_pdf(run, fs):
                 return
     if ext == ".pdf":
@@ -390,7 +416,7 @@ def _publish_conversion_failure(run: build_run._BuildRun, fs: build_run._FileSta
     # IR を持たない拡張子（PDF/PPTX 等）の一般失敗も rel・理由を残す。PDF は暗号化を判別可能な範囲で明示する。
     failure = {
         "doc": rel,
-        "reason": "password_protected" if (ext == ".pdf" and pdf_md._pdf_is_encrypted(rp)) else "conversion_failed",
+        "reason": "password_protected" if (ext == ".pdf" and build_pdf.is_encrypted(fs)) else "conversion_failed",
     }
     plan._log_expected_failure(failure["reason"], rel)
     fs.done_label = "失敗"
@@ -489,7 +515,7 @@ def _publish_converted(run: build_run._BuildRun, fs: build_run._FileState) -> No
     rp, rel, ext = fs.rp, fs.rel, fs.ext
     pre, arm_name, result, doc_present = fs.pre, fs.arm_name, fs.result, fs.doc_present
     pdf_evidence = None
-    pdf_extract_error = None
+    pdf_extract_error = pre.evidence_error if pre is not None else None
     if pre is None and ext == ".pdf" and arm_name == "pdf_text":
         # PDF の人向け MD は Evidence から組む（先読みの子は組み済み）。ここで抽出した Evidence はそのまま _generate_evidence へ渡す
         try:
@@ -503,7 +529,7 @@ def _publish_converted(run: build_run._BuildRun, fs: build_run._FileState) -> No
     dst = run.dr / (rel + ".md")                          # 出力名は必ず**原本 rel**（台帳/grep が一致）
     dst.parent.mkdir(parents=True, exist_ok=True)
     json_io.write_text_atomic(dst, result.md)      # 出力MD は委譲変換のまま＝バイト一致（決定的）
-    if pre is not None:
+    if pre is not None and pre.partial is not None:
         run.partial_extraction_suspected.extend(pre.partial)
     else:
         convert._check_partial_extraction(rp, result.md, rel, result.document, run.partial_extraction_suspected)
@@ -544,8 +570,7 @@ def _publish_converted_evidence(run: build_run._BuildRun, fs: build_run._FileSta
     # 同じ Document IR を Evidence へ移す
     # （consume_legacy で table cell list を順次空にし、密表で 2 組の cell object を同時保持しない）
     prerendered = pre.rendered if pre is not None else None
-    if prerendered is not None:
-        run.prefetch.claim(rel)
+    _claim_assets(run, fs)
     evidence_md = build_evidence._generate_evidence(
         run, rp,
         rel,
@@ -556,6 +581,7 @@ def _publish_converted_evidence(run: build_run._BuildRun, fs: build_run._FileSta
         precomputed_evidence=pre.evidence if pre is not None else pdf_evidence,
         prerendered=prerendered,
         precomputed_error=pdf_extract_error,
+        assets_ready=pre is not None and pre.assets_ready,
     )
     result.document = None
     if rel in run.source_failure_notices and evidence_md is not None:

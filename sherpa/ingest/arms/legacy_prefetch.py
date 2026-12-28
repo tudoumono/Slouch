@@ -3,6 +3,7 @@
 本体ループは今まで通り `ensure_ooxml` を呼び、キャッシュに当たって先へ進む。先変換が失敗・出力欠落したものはキャッシュへ入れず放置する（本体ループが 1 件ずつ変換し、原因の資料の失敗の理由・ログもそこで出る）。バッチ全体の失敗・時間切れ・異常終了・メモリの上限超えは、バッチの件数と理由を警告 1 行で残す。
 時間切れでバッチを止めたとき、実際に変換を始めたと分かる資料（.xls は資料ごとの開始の印、--convert-to の経路はバッチが 1 件のとき）が 1 件分の上限（`SHERPA_LEGACY_TIMEOUT`）以上使っていたら、その資料は時間切れの確定として `timed_out` に残す＝本体ループは同じ資料を変換し直さず、時間切れの失敗として記録する。確定できないもの（開始が分からない・上限に満たない・まだ着手していない）は今まで通り本体ループが変換する。
 バッチを始める前に空きメモリを確かめ、下限を下回る間は短く待つ。最大まで待っても空かなければ並列を 1 つ減らして進める（本体ループの 1 件変換は待たない）。
+並列が 1 本のときは確かめずに進める。ただし soffice 1 本の上限を自動の値より増やした割り振りでは 1 本でも確かめ、空かなければ先変換をやめて残りを本体ループに任せる。
 対象は libreoffice バックエンドだけ。1 バッチ＝同じ拡張子の最大 `SHERPA_LEGACY_BATCH` 件（原本の合計はメモリの割り振りの `libreoffice_batch_mb` まで。1 件で超えるものは単独）を 1 回の soffice 起動で変換し、
 `SHERPA_LEGACY_WORKERS` 本（割り振りの `libreoffice_workers` が上限）のスレッドがそれぞれ専用プロファイルでバッチを処理する（0 で先変換を行わない）。変換の結果は 1 件ずつ読んでキャッシュへ書く。
 設計: docs/design/rag.md「アーム一覧」
@@ -76,6 +77,7 @@ class LegacyPrefetcher:
         self.planned = 0
         self.stored = 0
         self._workers = workers
+        self._strict_memory = mem_guard.soffice_limit_raised()     # 空きを確かめられないバッチを 1 本も始めない
         for src, rel in items:
             entry = self._plan(Path(src), rel, Path(cache_root))
             if entry is not None:
@@ -84,9 +86,14 @@ class LegacyPrefetcher:
         self._threads: list[threading.Thread] = []
         self._allowed = self._alive = workers          # 進んでよい並列数・動いているスレッド数
         if self._bin and self._pending:
-            if workers > 1 and not mem_guard.wait_for_free_memory("旧形式の先変換"):
-                workers -= 1
-                _log.warning("メモリの空きが戻らないため、旧形式の先変換の並列を %d に減らして進めます", workers)
+            needs_check = workers > 1 or (self._strict_memory and workers > 0)
+            if needs_check and not mem_guard.wait_for_free_memory("旧形式の先変換"):
+                if self._strict_memory:
+                    workers = 0
+                    _log.warning("メモリの空きが戻らないため、旧形式の先変換を行いません。本体が 1 件ずつ変換します")
+                else:
+                    workers -= 1
+                    _log.warning("メモリの空きが戻らないため、旧形式の先変換の並列を %d に減らして進めます", workers)
             self._workers = self._allowed = workers
             firsts = [b for b in (self._take_batch() for _ in range(workers)) if b]
             self._alive = len(firsts)
@@ -158,10 +165,18 @@ class LegacyPrefetcher:
             if self._alive > self._allowed:
                 self._alive -= 1
                 return False
-            single = self._allowed <= 1
-        if single or mem_guard.wait_for_free_memory("旧形式の先変換"):
+            if self._strict_memory and not self._pending:
+                return True                       # 次のバッチが無い（続く _take_batch が空で終わる）
+            skip_check = self._allowed <= 1 and not self._strict_memory
+        if skip_check or mem_guard.wait_for_free_memory("旧形式の先変換"):
             return True
         with self._cond:
+            if self._strict_memory:
+                self._alive -= 1
+                self._allowed = min(self._allowed, self._alive)
+                _log.warning("メモリの空きが戻らないため、旧形式の先変換の並列を %d に減らします（0 なら残りは本体が 1 件ずつ変換します）",
+                             self._alive)
+                return False
             if self._allowed > 1:
                 self._allowed -= 1
                 _log.warning("メモリの空きが戻らないため、旧形式の先変換の並列を %d に減らして進めます", self._allowed)

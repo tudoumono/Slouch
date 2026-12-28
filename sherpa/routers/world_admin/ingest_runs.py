@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from fastapi import HTTPException, Query, Request
 
-from sherpa import store
+from sherpa import ocr_activation_notice, store
 from sherpa.ingest import worker_status
 from sherpa.routers.ingest_messages import last_failure_message as _last_failure_message
 from sherpa.api_models import folders
@@ -46,7 +46,7 @@ def ingest_workers_status(request: Request):
             result["ocr_message"] = None if ocr.get("available") else (
                 "画像の中の文字を読む処理が動いていません。検索には、すでに読み取れた内容だけが使われます")
             if ocr.get("unavailable_reason") == "samples_only":
-                result["ocr_message"] = "OCR は見本専用です。資料登録後に make up を実行してください。"
+                result["ocr_message"] = f"OCR: {ocr_activation_notice.samples_only_notice().message}"
     except Exception:
         result["ocr_message"] = "画像の中の文字を読む処理の状態を確認できませんでした"
     return result

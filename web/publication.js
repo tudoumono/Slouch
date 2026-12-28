@@ -56,6 +56,16 @@
         ' ' + btn('delete', s.busy, 'btn-ghost danger')) + '</tbody></table></div>';
   }
 
+  function liveCheck({busy, live}) {
+    if (busy || live?.status !== 'ready') return '';
+    if (live.ingesting) return '<p>取り込み中のため、公開中のデータは未確認です。完了後に「再読み込み」で再確認してください。</p>';
+    const issues = (live.blocked || []).map(msg => note('公開中のデータ　' + msg)).join('');
+    if (live.graph_pending) return note('グラフの前回の照合が未完了です。「グラフのみ再構築」をやり直してください。') + issues;
+    if (live.graph_format_mismatch) return note('グラフの保存形式が古いため、「グラフのみ再構築」で作り直してください。') + issues;
+    // 接続できない場合も false になり得るため、ほかの指摘があれば確認済みとしない。
+    return issues || (live.graph_format_mismatch === false ? '<p>グラフの保存形式は確認済みです。</p>' : '');
+  }
+
   function details(s) {
     const files = delta(s).filter(d => Array.isArray(d.list) && d.length).map(d =>
       `<h3>${d.name}${d.list.length < d.length ? "（先頭 " + d.list.length + " 件）" : ""}</h3><pre>${text(d.list.join('\n'))}</pre>`).join('');
@@ -147,7 +157,7 @@
       <p>資料の一覧・グラフ・全文検索はまとめて切り替わります。原本のフォルダは共通です。</p>
       <div role="status">${text(message)} ${s.busy?Sherpa.progressHTML({label:'公開処理中です。',announce:false}):''} ${link('jobs','処理状況の詳細確認')}</div>
       ${s.failure?note(s.failure):''}
-      ${compare(s)}${(s.blocked || []).map(note).join('')}
+      ${compare(s)}${(s.blocked || []).map(note).join('')}${liveCheck(s)}
       <p>共有キャッシュ ${size(s.shared_bytes)}　空き ${size(s.free_bytes)}</p>
       ${details(s)}
       ${s.standby?`<div class="pub-row">${btn('refresh',s.busy || short)} ${text(embedCost(s.standby).message)}</div>`:''}
@@ -219,7 +229,7 @@
     const detail = live ? '公開中　データ' + text(live.slot) : '公開記録なし';
     summary.innerHTML = `<div><b>${detail}</b><span>${text(modes[s.mode])}</span></div>
       <nav>${link('checks','動作確認')}<button type="button" class="btn-ghost mini">検索データの公開</button></nav>`;
-    if (live?.graph_format_mismatch === null) summary.append('グラフの保存形式は未確認です。');
+    if (live?.graph_format_mismatch === null) summary.append('グラフの保存形式は未確認です。「検索データの公開」の詳細で確認してください。');
     summary.querySelector('button').onclick = () => $('tabbtn-publication').click();
   }
 

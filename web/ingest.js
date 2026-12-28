@@ -22,10 +22,11 @@ function embeddingDestination(target) {
 
 // /worlds 取得の共有: 初期ロード時の loadList と下段セレクタ初期化の同時多発フェッチを1本化する。
 // 同じ tick 内の複数呼び出しは同一 Promise を返す（結果はキャッシュしない＝完了後の呼び出しは必ず新規フェッチ＝mutation 後も古いデータを掴まない）。
+const _INGEST_READ_OPTS = { timeoutMs: 15000 };   // 応答が来ない読み取りも失敗として扱い、取り直しへ進める
 let _worldsInFlight = null;
 function fetchWorldsShared() {
   if (!_worldsInFlight) {
-    _worldsInFlight = api('GET', '/worlds')
+    _worldsInFlight = api('GET', '/worlds', undefined, _INGEST_READ_OPTS)
       .then(d => {
         if (!d.worlds?.length) $('reg-target').textContent = embeddingDestination(d.registration_embedding);
         return d.worlds || [];
@@ -35,16 +36,29 @@ function fetchWorldsShared() {
   return _worldsInFlight;
 }
 
+// ---- 読み取り（GET）の失敗後の取り直し ----
+// 間隔を延ばしながら有限回だけ取り直し、使い切ったら利用者のボタンに任せる。操作（POST・DELETE）は再送しない。
+const _INGEST_POLL_MS = 3000, _INGEST_READ_RETRIES = 8;
+const _INGEST_RECHECK_HTML = ' <button class="mini" data-status-retry>もう一度確認</button>';
+function ingestRetryDelay(failures) { return Math.min(_INGEST_POLL_MS * 2 ** (failures - 1), 60000); }
+
 // ---- 登録中のフォルダ（単一World・登録済みなら1件だけ表示） ----
 // 資料フォルダは全体で1本。未登録なら登録カード、登録済みなら現在のフォルダと操作（ファイルの状態を更新／今すぐ更新／削除）だけを出す。
+let _listRetryTimer = null, _listFailures = 0;
 async function loadList() {
+  clearTimeout(_listRetryTimer);
+  if (_accessLost) return;
   $('list').setAttribute('aria-busy', 'true');
   $('list').innerHTML = '<div class="loading" style="padding:14px 0">' + Sherpa.progressHTML({label:'資料フォルダを読み込んでいます...'}) + '</div>';
   try {
     const ws = await fetchWorldsShared();
+    if (_accessLost) return;
+    _listFailures = 0;
     const w = ws[0] || null;
     const ids = new Set(ws.map((x) => x.world_id));
-    for (const wid of _statusAlerts.keys()) if (!ids.has(wid)) _statusAlerts.delete(wid);
+    for (const wid of [..._statusAlerts.keys(), ..._runningWorldIds]) if (!ids.has(wid)) forgetIngestWorld(wid);
+    for (const wid of _missingResynced) if (!ids.has(wid)) _missingResynced.delete(wid);
+    _updatePickbtnState();
     renderNoticeCenter();
     $('regcard').hidden = !!w;                          // 登録済みなら登録フォームは出さない
     $('currentcard').hidden = !w;
@@ -82,8 +96,15 @@ async function loadList() {
       + '<div data-recovery><p role="status">グラフの更新先を確認中…</p></div></section></div>';
     loadStat(w.world_id);                               // 入った件数/未対応/グラフ
   } catch (e) {
-    $('list').innerHTML = `<div class="danger">登録情報を取得できません: ${esc(e.message)}</div>`;
+    if (isAccessError(e)) { loseAccess(); return; }
+    const retry = ++_listFailures <= _INGEST_READ_RETRIES;
+    $('list').innerHTML = `<div class="danger">登録情報を取得できません: ${esc(e.message)}${retry ? '' : _INGEST_RECHECK_HTML}</div>`;
     $('currentcard').hidden = false;
+    clearTimeout(_listRetryTimer);
+    if (retry) _listRetryTimer = setTimeout(() => {
+      loadList();
+      if (!$('version').value) reloadStatusSection();   // 下段もフォルダを知らないままなら、同じ `/worlds` の応答で復旧させる
+    }, ingestRetryDelay(_listFailures));
   } finally {
     $('list').setAttribute('aria-busy', 'false');
   }
@@ -210,16 +231,27 @@ function showOptimisticRegisteredRow(worldId, label, path) {
 // 未登録フォルダの新規登録は資料フォルダ行自体が背景で作られるため、受付直後は通常の /worlds 一覧・status に現れない。
 // 行が現れるまでは受付 run（run_id）を /ingest/runs で追跡し、現れたら通常の reloadAll/loadStat のポーリングへ切り替える。
 // 行が現れないまま run が terminal（failed）に達した場合は登録失敗として表示する。
-async function trackNewRegistration(worldId, runId) {
+// 実行中と分かる間は追い続ける。記録が見つからない場合は読み取りの失敗と同じく有限回で止め、再確認のボタンを出す。
+async function trackNewRegistration(worldId, runId, failures = 0) {
+  if (_accessLost) return;
+  const live = (r) => r.status === 'extracting' || r.status === 'queued';
+  const showIfRegistered = async () => {
+    if (!(await fetchWorldsShared()).some((w) => w.world_id === worldId)) return false;
+    $('listmsg').textContent = '';
+    expectIngestRun(worldId, runId);
+    reloadAll(worldId);
+    return true;
+  };
   try {
-    const ws = await fetchWorldsShared();
-    if (ws.some((w) => w.world_id === worldId)) {
-      reloadAll(worldId);
-      return;
-    }
-    const { run: mark } = await api('GET', `/ingest/runs/mark?world=${encodeURIComponent(worldId)}&run_id=${runId}`);
-    const run = mark && mark.status !== 'extracting' && mark.status !== 'queued' ? ((await api('GET', `/ingest/runs?world=${encodeURIComponent(worldId)}`)).runs || []).find((r) => r.id === runId) : null;
-    if (run && run.status !== 'extracting' && run.status !== 'queued') {
+    if (await showIfRegistered()) return;
+    const { run: mark } = await api('GET', `/ingest/runs/mark?world=${encodeURIComponent(worldId)}&run_id=${runId}`, undefined, _INGEST_READ_OPTS);
+    const run = mark && !live(mark)
+      ? ((await api('GET', `/ingest/runs?world=${encodeURIComponent(worldId)}`, undefined, _INGEST_READ_OPTS)).runs || []).find((r) => r.id === runId)
+      : mark;
+    if (!run) throw new Error('受け付けた取り込みの記録が見つかりません');
+    if (failures) $('listmsg').textContent = '';
+    if (!live(run)) {
+      if (await showIfRegistered()) return;   // 一覧を見た後に行が作られ、そのまま終わった場合は失敗ではない
       $('regmsg').innerHTML = run.failure_message
         ? `<span class="danger">${esc(run.failure_message)}</span>`
         : `<span class="danger">登録に失敗しました（状態: ${esc(run.status)}）。もう一度お試しください。</span>`;
@@ -227,10 +259,21 @@ async function trackNewRegistration(worldId, runId) {
       reloadAll();
       return;
     }
-    setTimeout(() => trackNewRegistration(worldId, runId), 3000);
+    setTimeout(() => trackNewRegistration(worldId, runId), _INGEST_POLL_MS);
   } catch (e) {
-    $('regmsg').innerHTML = `<span class="danger">状況を確認できません: ${esc(e.message)}</span>`;
-    reloadAll();
+    if (_accessLost || isAccessError(e)) { loseAccess(); return; }
+    if (e.status !== 404 && failures < _INGEST_READ_RETRIES) {
+      // 登録カードは隠れているので、見えている側の欄に出す。
+      $('listmsg').innerHTML = `<span class="danger">状況を確認できません: ${esc(e.message)}（自動で確認し直します）</span>`;
+      setTimeout(() => trackNewRegistration(worldId, runId, failures + 1), ingestRetryDelay(failures + 1));
+      return;
+    }
+    // 登録カードへ戻すと、続いているかもしれない取り込みを重ねて登録させてしまうため、受付済みの行に残す。
+    $('listmsg').textContent = '';
+    (document.querySelector(`[data-stat="${worldId}"]`) || $('list')).innerHTML =
+      `<span class="danger">状況を確認できません: ${esc(e.message)}</span>`
+      + ` <button class="mini" data-track-run="${esc(runId)}" data-track-world="${esc(worldId)}">もう一度確認</button>`
+      + '<div class="muted">取り込みは続いている可能性があります。登録し直さずに確認してください。</div>';
   }
 }
 
@@ -311,6 +354,13 @@ $('pickbtn').addEventListener('click', openPicker);
 $('regbtn').addEventListener('click', register);
 $('diffbtn').addEventListener('click', checkDiff);
 $('list').addEventListener('click', (e) => {
+  if (e.target.closest('[data-status-retry]')) { rearmAcceptedRuns(); return reloadAll(); }
+  const tr = e.target.closest('[data-track-run]');
+  if (tr) {
+    const { trackWorld, trackRun } = tr.dataset;
+    tr.parentElement.innerHTML = Sherpa.progressHTML({label:'取り込みの状況を確認中...'});
+    return trackNewRegistration(trackWorld, Number(trackRun));
+  }
   const fs = e.target.closest('[data-file-state]'); if (fs) return fileState(fs.dataset.fileState);
   const choice = e.target.closest('[data-choice]');
   if (choice) return refresh(choice.dataset.world, choice.dataset.choice);

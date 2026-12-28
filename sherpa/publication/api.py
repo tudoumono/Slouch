@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from sherpa import store, update_wait
 from sherpa.deps import _current_user, _require_admin
 from sherpa.grep_tool import valid_world
+from sherpa.store.db import _connect
 
 from . import manifest, progress, state
 
@@ -124,7 +125,21 @@ def status(world: str, request: Request):
         return _status(world)
 
 
+def _ingesting(c, world):
+    return c.execute(
+        "SELECT 1 FROM ingest_runs WHERE version=%s AND status IN ('queued','extracting') LIMIT 1",
+        (world,)).fetchone() is not None
+
+
+def _ingesting_now(world):
+    with _connect() as c:
+        return _ingesting(c, world)
+
+
 def _status(world):
+    """公開状態の詳細を返す。
+    守ること: 取り込み中は公開記録と検索データが一時的に食い違うため、検査の前後どちらかで取り込み中なら未確認と示す。"""
+    ingesting = _ingesting_now(world)
     data = state.ensure(world)
     if data["busy"]:
         try:
@@ -133,7 +148,13 @@ def _status(world):
         except HTTPException as exc:
             if exc.status_code != 409:
                 raise
-    return _snapshot(data)[0]
+    view = _snapshot(data)[0]
+    if ingesting or _ingesting_now(world):
+        live = view["live"]
+        live["ingesting"] = True
+        if "graph_format_mismatch" in live:
+            live["graph_format_mismatch"] = None  # 概要と同じく未確認として扱う
+    return view
 
 
 def _search(data, cmd, view, actor):
@@ -241,9 +262,7 @@ def operate(world: str, cmd: Command, request: Request):
     actor = _admin(request, world)
     operation = nullcontext() if cmd.action in {"search", "mode"} else update_wait.synchronous_work(publication=world)
     with operation, state.locked(world) as (c, data):
-        if cmd.action not in {"search", "mode"} and c.execute(
-                "SELECT 1 FROM ingest_runs WHERE version=%s AND status IN ('queued','extracting') LIMIT 1",
-                (world,)).fetchone():
+        if cmd.action not in {"search", "mode"} and _ingesting(c, world):
             raise HTTPException(409, "取り込みが完了してから操作してください。")
         snapshot = _snapshot(data)
         view = snapshot[0]

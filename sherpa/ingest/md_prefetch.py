@@ -1,6 +1,7 @@
 """MD化の重い純粋計算（アーム変換・Evidence 抽出）をファイル単位で別プロセスへ先読みする。
 
 集計とファイル書込は親の直列ループのまま、子は変換結果を返すだけ（DB・system_settings・ネットワークは使わない）。
+PDF は 1 件ごとに時間上限で止められるよう、専用の子（`pdf_bound`）へ渡す。
 先読みの対象・窓の広さ・失敗時に親の直列経路へ戻す扱いはこのモジュールが持つ。
 設計: docs/design/rag.md「人向け MD と RAG 正本の作り分け（マージの実際）」
 """
@@ -13,14 +14,14 @@ import shutil
 import sys
 import time
 from collections import deque
-from concurrent.futures import Future, ProcessPoolExecutor
+from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
 
 from ..env_int import env_int
-from . import child_registry, mem_guard, resource_meter
+from . import child_registry, mem_guard, pdf_bound, resource_meter
 
 _log = logging.getLogger("sherpa.ingest.convert")   # 変換ログ（make logs convert）と同じ名前
 
@@ -53,7 +54,7 @@ class Job:
     """先読み 1 件（原本 rel・原本の絶対パス・担当アーム名・拡張子）。
 
     `render`＝子で rag.md の描画まで行う（親が判定済み。VLM の補足観測が起きない・xlsx の Office 表示補完が無効のとき）。
-    `assets_dir`＝子が素材を書く `dr_rag/(rel+".assets")`。
+    `assets_dir`＝子が素材を書く `dr_rag/(rel+".assets")`（PDF は描画しないときも渡し、成功したときだけ置かれる）。
     `size`＝計画で測った原本のサイズ（大きいものを先に出す並びに使う。None なら `Prefetcher` が測る）。
     """
     rel: str
@@ -98,17 +99,25 @@ class Prefetched:
     `evidence`＝Evidence を作る拡張子のときだけ（xlsx は `excel_display` 適用済み）。描画まで済んだとき（`rendered`）は None。
     `max_rss_kb`＝子プロセスのここまでの最大メモリ（KB）。
     `source_stat`＝子が原本を読む直前の `source_stat()`。`guard_ok`＝子での入口ガードの再判定が通ったか（False なら変換していない）。
+    以下は PDF だけ: `timed_out`＝時間切れで止めた（ほかの項目は空）。`assets_ready`＝素材を `assets_dir` へ取り出し済み。
+    `evidence_error`＝Evidence・描画の失敗（親は抽出し直さずに失敗の知らせにする）。`pdf_quality`・`pdf_encrypted`＝本文が無いときの理由の判定。
+    `partial` が None なら部分抽出の判定を親が行う。
     """
     arm_name: str
     result: object
     has_document: bool
-    partial: list[dict]
+    partial: list[dict] | None
     evidence: object | None
     source_stat: tuple | None = None
     guard_ok: bool = True
     rendered: Rendered | None = None
     max_rss_kb: int = 0
     elapsed_ms: float = 0.0
+    timed_out: bool = False
+    assets_ready: bool = False
+    evidence_error: BaseException | None = None
+    pdf_quality: tuple[str, float] | None = None
+    pdf_encrypted: bool | None = None
 
 
 def source_stat(path) -> tuple | None:
@@ -158,40 +167,33 @@ def _render_in_child(path: Path, rel: str, evidence, render: bool,
 def _compute(path_str: str, arm_name: str, ext: str, rel: str, render: bool = False,
              assets_dir: str | None = None) -> Prefetched:
     """子プロセスで動く。① 原本の stat を取り入口ガードを判定し直す ② アームで変換 ③ 消費前の Document IR から部分抽出の疑いを作る
-    ④ Evidence を抽出する（pdf_text は人向け MD を組むため②の直後に抽出し `result.md` を差し替える）⑤ `render` のときは素材の書出し・描画まで行い、親が書く中身を返す（失敗したら素材を消して Evidence までで返す）。
-    文字の層が無い PDF（②が None）も④⑤を子で済ませる（`result` は None のまま返し、変換済みか失敗かは親が決める）。"""
-    from . import evidence as ingest_evidence, excel_display; from .derived import convert, pdf_md, base, evidence_build, plan
-    from .arms import ooxml_arm, pdf_text_arm
+    ④ Evidence を抽出する ⑤ `render` のときは素材の書出し・描画まで行い、親が書く中身を返す（失敗したら素材を消して Evidence までで返す）。
+    PDF は `pdf_child.compute`（文字の層が無くても④⑤まで済ませ、変換済みか失敗かは親が決める）。"""
+    if arm_name == "pdf_text":
+        from . import pdf_child
+        return pdf_child.compute(Path(path_str), rel, render, assets_dir)
+    from . import evidence as ingest_evidence, excel_display; from .derived import convert, base, evidence_build, plan
+    from .arms import ooxml_arm
 
-    arm = {"ooxml": ooxml_arm.OoxmlArm, "pdf_text": pdf_text_arm.PdfTextArm}[arm_name]()
+    arm = ooxml_arm.OoxmlArm()
     path = Path(path_str)
     stat = source_stat(path)
     if plan._precheck_target(path, ext, {ext})[0] != "ok":      # ガードに掛かる原本は子で開かない
         return Prefetched(arm_name, None, False, [], None, stat, guard_ok=False)
     result = arm.convert(path)
     if result is None:
-        evidence = rendered = None
-        if ext == ".pdf" and arm_name == "pdf_text":
-            try:
-                evidence = ingest_evidence.extract(path)
-            except Exception:                                        # 失敗の知らせは親が同じ抽出をして出す
-                return Prefetched(arm_name, None, False, [], None, stat)
-            evidence, rendered = _render_in_child(path, rel, evidence, render, assets_dir)
-        return Prefetched(arm_name, None, False, [], evidence, stat, rendered=rendered)
+        return Prefetched(arm_name, None, False, [], None, stat)
     document = result.document
     result.document = None
     if result.md is None:
         return Prefetched(arm_name, result, document is not None, [], None, stat)
     evidence = None
-    if ext == ".pdf" and arm_name == "pdf_text":                     # 人向け MD は Evidence から組むので、先に抽出して差し替える
-        evidence = ingest_evidence.extract(path)
-        pdf_md._apply_pdf_human_md(result, evidence, path)
     partial: list[dict] = []
     convert._check_partial_extraction(path, result.md, rel, document, partial)
     if ext in ooxml_arm._IR_EXTS and document is not None:
         document.doc_id = rel
         document.source.path = rel
-    if evidence is None and ext in base.EVIDENCE_EXT and evidence_build._evidence_arm_selected(ext, arm_name):
+    if ext in base.EVIDENCE_EXT and evidence_build._evidence_arm_selected(ext, arm_name):
         evidence = ingest_evidence.extract(path, legacy_ir=document, consume_legacy=document is not None)
         if path.suffix.lower() == ".xlsx":
             excel_display.enrich_evidence(evidence, path)
@@ -205,7 +207,8 @@ class Prefetcher:
 
     先に出した大きいものを除く提出済みで未取得（計算中＋完了待ち）は ワーカー数×2 件まで（未取得の合計は ワーカー数×3 件まで）。
     `take` した rel が未提出なら窓に関係なく先に提出する（超過は 1 件まで）。
-    子の例外・プロセス死・想定外の形は `take` が None を返す＝呼び出し側が直列経路で計算し直す。
+    子の例外・プロセス死・想定外の形は `take` が None を返す＝呼び出し側が直列経路で計算し直す。PDF の時間切れは `timed_out` の結果で返す（計算し直させない）。
+    ワーカー数の担当スレッドが 1 件ずつ、PDF は専用の子、ほかはプロセスプールへ渡して待つ（合わせた同時実行をワーカー数に保つ）。
     子に渡す前に空きメモリを確かめる。下限を下回る間は最初の提出で短く待ち、最大まで待っても空かなければ同時に走らせる子を 1 つ減らして進める。`take` の途中では待たず、その回は提出しない（親が待たされない）。
     """
 
@@ -231,7 +234,13 @@ class Prefetcher:
         self._pool: ProcessPoolExecutor | None = ProcessPoolExecutor(
             max_workers=workers, mp_context=multiprocessing.get_context("spawn"),
             initializer=child_registry.guard_parent, initargs=(os.getpid(),))
-        self._pump(wait=True)
+        self._pdf = pdf_bound.PdfChildPool()
+        self._dispatch = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="md-prefetch")
+        try:
+            self._pump(wait=True)
+        except BaseException:
+            self.close()                                   # 構築中の中断では __exit__ が呼ばれず、提出済みの子が残る
+            raise
 
     def __enter__(self) -> "Prefetcher":
         return self
@@ -239,10 +248,15 @@ class Prefetcher:
     def __exit__(self, *exc) -> None:
         self.close()
 
+    def _run_job(self, pool: ProcessPoolExecutor, job: Job) -> Prefetched:
+        """担当スレッドで動く。"""
+        if job.arm_name == "pdf_text":
+            return self._pdf.run(job)
+        return pool.submit(compute, job.path, job.arm_name, job.ext, job.rel, job.render, job.assets_dir).result()
+
     def _submit(self, job: Job) -> bool:
         try:
-            fut = self._pool.submit(compute, job.path, job.arm_name, job.ext, job.rel,
-                                    job.render, job.assets_dir)
+            fut = self._dispatch.submit(self._run_job, self._pool, job)
         except Exception:
             _log.warning("MD化の先読みを提出できませんでした（直列で処理します）", exc_info=True)
             self._queue.clear()
@@ -335,6 +349,9 @@ class Prefetcher:
             if isinstance(exc, BrokenProcessPool):
                 self._stop_broken_pool()
             self._discard_assets(job)
+            from .derived import base
+            if job.arm_name == "pdf_text" and isinstance(exc, OSError) and base.disk_full(exc):
+                raise                                     # 容量不足は計算し直さずに知らせる
             return None
         if not isinstance(got, Prefetched) or got.arm_name != job.arm_name:
             _log.warning("MD化の先読み結果の形が想定外でした（直列で計算し直します）")
@@ -344,10 +361,14 @@ class Prefetcher:
         if not got.guard_ok or got.source_stat is None or got.source_stat != source_stat(path):
             self._discard_assets(job)
             return None                                   # 子が読んだ後に原本が変わった＝古い中身を新しいキャッシュキーで残さない
+        if got.timed_out:
+            return got
         self.used += 1
         if got.rendered is not None:
             self.rendered += 1
             self._unclaimed[rel] = got.rendered.assets_dir
+        elif got.assets_ready:
+            self._unclaimed[rel] = job.assets_dir
         return got
 
     def claim(self, rel: str) -> None:
@@ -361,14 +382,27 @@ class Prefetcher:
             shutil.rmtree(job.assets_dir, ignore_errors=True)
 
     def _stop_broken_pool(self) -> None:
-        """壊れたプールの子が全て止まるのを待ってから、未取得分の素材を消す（以降は全件を親が直列で計算する）。"""
+        """壊れたプールの子が全て止まるのを待ってから、未取得分の素材を消す（以降は時間切れと分かった PDF を除き親が直列で計算する）。"""
         pool, self._pool = self._pool, None
         self._queue.clear()
-        if pool is not None:
-            pool.shutdown(wait=True, cancel_futures=True)
+        self._shutdown(pool)
         for job, _f in self._inflight.values():
             self._discard_assets(job)
-        self._inflight.clear()
+        self._inflight = {r: (job, f) for r, (job, f) in self._inflight.items() if self._timed_out(f)}
+
+    @staticmethod
+    def _timed_out(fut: Future) -> bool:
+        """担当スレッドの合流後に呼ぶ（全ての Future が完了か取消しになっている）。"""
+        return not fut.cancelled() and fut.exception() is None and getattr(fut.result(), "timed_out", False)
+
+    def _shutdown(self, pool: ProcessPoolExecutor | None) -> None:
+        """処理中の PDF の子を止め、ほかの子の終わりを待ち、担当スレッドを全て合流させる。"""
+        self._pdf.cancel()
+        self._dispatch.shutdown(wait=False, cancel_futures=True)
+        if pool is not None:
+            pool.shutdown(wait=True, cancel_futures=True)
+        self._dispatch.shutdown(wait=True)
+        self._pdf.close()
 
     def close(self) -> None:
         if self._closed:
@@ -378,8 +412,7 @@ class Prefetcher:
         self._queue.clear()
         self._leftover_dirs.extend(j.assets_dir for j, _f in self._inflight.values() if j.assets_dir)
         self._inflight.clear()
-        if pool is not None:
-            pool.shutdown(wait=True, cancel_futures=True)
+        self._shutdown(pool)
         for leftover in (*self._leftover_dirs, *self._unclaimed.values()):
             shutil.rmtree(leftover, ignore_errors=True)
         self._leftover_dirs.clear()

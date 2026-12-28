@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import logging
-import psycopg
 
 from ... import store, worlds; from ...es import base, indices, freshness
+from ...store.db import try_world_lock
 from .. import failure_reasons; from ..derived import sigs, human_refresh
 from ..failed_docs_derive import FAILURE_LIST_KEYS as _FAILURE_LIST_KEYS, failed_docs_from_derived as _failed_docs_from_derived, is_noise_rel as _is_noise_rel
 
@@ -91,14 +91,12 @@ def _settle_notice_markers(world: str, sig: str | None) -> None:
 
 
 def seed_failed_docs_once(world: str) -> bool:
-    """`_seed_failed_docs_locked` を、取り込みが走っていないときだけ（ロックを待たずに）行う。画面の読み出しから呼ぶ。"""
+    """`_seed_failed_docs_locked` を、ロックを待たずに取れたときだけ行う（他が保持中なら次回に譲る）。画面の読み出しから呼ぶ。"""
     if not worlds.derived_dir(world).is_dir() or (worlds.derived_dir(world) / _FAILED_DOCS_SEEDED_MARKER).exists():
         return False
     try:
-        with store.world_lock(world, timeout_ms=200):
-            return _seed_failed_docs_locked(world)
-    except psycopg.errors.LockNotAvailable:
-        return False
+        with try_world_lock(world) as acquired:
+            return _seed_failed_docs_locked(world) if acquired else False
     except Exception:
         _log.warning("失敗の一覧の初回の記録に失敗しました（次回に再試行）: world=%s", world, exc_info=True)
         return False

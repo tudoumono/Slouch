@@ -227,6 +227,28 @@ def world_lock(world_id, *, timeout_ms: int | None = None):
 
 
 @contextlib.contextmanager
+def try_world_lock(world_id):
+    """`world_lock` と同じ鍵の排他ロックを待たずに試し、取得できたかを bool で渡す（他が保持中なら False）。
+    False は競合だけを表す。接続や問い合わせの失敗は例外のまま呼び出し元へ出す。
+    """
+    _ensure()
+    key = _world_lock_key(world_id)
+    conn = psycopg.connect(_connections._dsn(), autocommit=True)
+    acquired = False
+    try:
+        acquired = conn.execute("SELECT pg_try_advisory_lock(%s)", (key,)).fetchone()[0]
+        yield acquired
+    finally:
+        try:  # unlock は取得できたときだけ・best-effort。
+            if acquired:
+                conn.execute("SELECT pg_advisory_unlock(%s)", (key,))
+        except Exception:
+            pass
+        finally:
+            conn.close()
+
+
+@contextlib.contextmanager
 def world_lock_shared(world_id, *, timeout_ms: int | None = None, connect_timeout: float | None = None):
     """world 単位の Postgres advisory lock（共有・読み取り専用処理向け）。
     `world_lock`（排他）と同じ鍵（`_world_lock_key`）を `pg_advisory_lock_shared` で取得する。共有ロックの保持者同士は待たず、`world_lock`（rebind/削除/取り込み）とは相互排他になる（読み取り中の rebind による原本 root と派生物/索引の世代の食い違いを防ぐ）。

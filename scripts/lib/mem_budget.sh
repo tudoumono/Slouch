@@ -17,8 +17,14 @@
 #   Neo4j 1 回の書き込み上限（dbms.memory.transaction.total.max）= Neo4j ヒープの 70%（Neo4j の既定と同じ）。
 #     SHERPA_NEO4J_TX_MEMORY_MAX（10m 以上の 4g・2048m の形、または 0＝無制限・.env）があればその値。
 #   LibreOffice  = clamp(M の 15%, 3072, 4096)（soffice 1 本の上限。残りが足りなければ減らす）
+#     SHERPA_LEGACY_MEMORY_FIXED（2g〜6g・4096m の形・.env）があればその値（6144 を超える指定は 6144）。
+#     他の部品は自動の値を引いて計算し、増やす分は「残り」からだけ出す。残りが 4096 と 1 本の上限の大きい方を切る指定は、
+#     収まる値まで減らして警告する（自動の値より小さくはしない）。
+#     自動の割り当てが 0 の小さい機械では割り当ては 0 のままにし、起動側（mem_guard）が既定の上限と指定値の小さい方を使う。
 #   LibreOffice 本数 = 旧形式の先変換が同時に立てる soffice の上限。1 本は上の値で確保し、2 本目からは「残り」から 1 本ずつ引いて
 #                  4096 以上残る範囲だけ増やす（希望の本数まで。残りの値そのものは変えない）。CPU の数には左右されない。
+#                  指定値で自動より増やしたとき（libreoffice_raised）は、上の 1 本を本体の 1 件変換の分とし、先変換は 1 本目から「残り」から引く。
+#                  本体と先変換が同時に上限まで使っても 4096 を残すため。1 本も入らなければ 0 本（先変換しない）。
 #                  希望 = SHERPA_LEGACY_WORKERS（0〜8・0 は 1 と数える）、読めなければ SHERPA_MD_WORKERS（1〜8）、それも無ければ 4
 #   LibreOffice 1 回に渡す原本の合計 = 64MB（先変換が 1 回の起動にまとめる原本の大きさの上限。1 件で超えるものは単独で渡す）
 #   OCR 上限     = min(基準の値, 他と LibreOffice を引いた残り)・256 未満にしない（1 本あたり。SHERPA_OCR_MEMORY_LIMIT は上限として扱い、自動の値より小さいときだけそれを使う）
@@ -48,7 +54,7 @@ _mb_clamp() {  # $1=値 $2=下限 $3=上限
   echo "$v"
 }
 
-# 単位付きの値（4g・4096m・4096）を MB にする。読めなければ空。
+# 単位付きの値（4g・4096m・4096）を MB にする。先頭の 0 は 10 進として読む。読めなければ空。
 _mb_parse() {
   local s
   s="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
@@ -57,10 +63,10 @@ _mb_parse() {
   esac
   s="${s%b}"
   case "$s" in
-    *g) s="${s%g}"; case "$s" in ""|*[!0-9]*) return 0 ;; esac; echo $((s * 1024)) ;;
-    *m) s="${s%m}"; case "$s" in ""|*[!0-9]*) return 0 ;; esac; echo "$s" ;;
+    *g) s="${s%g}"; case "$s" in ""|*[!0-9]*) return 0 ;; esac; echo $((10#$s * 1024)) ;;
+    *m) s="${s%m}"; case "$s" in ""|*[!0-9]*) return 0 ;; esac; echo $((10#$s)) ;;
     *[!0-9]*|"") return 0 ;;
-    *) echo $((s / 1048576)) ;;
+    *) echo $((10#$s / 1048576)) ;;
   esac
 }
 
@@ -111,7 +117,7 @@ mem_budget_load_env() {
     SHERPA_OCR_MODEL SHERPA_OCR_DET_LIMIT_TYPE SHERPA_OCR_DET_LIMIT_SIDE_LEN SHERPA_OCR_MAX_IMAGE_SIDE SHERPA_OCR_MAX_IMAGE_PIXELS SHERPA_OCR_REC_BATCH_SIZE \
     SHERPA_OCR_ONEDNN SHERPA_OCR_MAX_PIXELS SHERPA_OCR_MAX_INPUT_BYTES \
     SHERPA_NEO4J_HEAP_FIXED SHERPA_NEO4J_PAGECACHE_FIXED SHERPA_NEO4J_TX_MEMORY_MAX \
-    SHERPA_LEGACY_WORKERS SHERPA_MD_WORKERS
+    SHERPA_LEGACY_MEMORY_FIXED SHERPA_LEGACY_WORKERS SHERPA_MD_WORKERS
 }
 
 # 設定値 $2 を MB にして、$3 MB 以上のときだけ MB_PARSED に入れて 0 を返す。読めない・小さすぎるときは 1 を返し、MB_NEO_NOTE に変数名 $1 を足す。
@@ -326,8 +332,43 @@ mem_budget_compute() {
     MB_NEO_TX="$MB_PARSED"; MB_NEO_TX_FIXED=1
   fi
   MB_REST=$((m - MB_OS - MB_ES_LIMIT - MB_NEO_HEAP - MB_NEO_PC - MB_LO - MB_OCR * MB_OCR_WORKERS))
+  mem_budget_fix_lo
   [ "$MB_REST" -lt 0 ] && MB_REST=0
   mem_budget_compute_lo
+  return 0
+}
+
+# LibreOffice 1 本の指定値を MB_LO と MB_REST に反映する（mem_budget_compute から、他の部品が決まった後に呼ぶ）。
+# MB_LO_WANTED（指定値 MB。指定なし・読めないときは空）・MB_LO_RAISED（自動より増やしたら 1）・MB_LO_NOTE（指定どおりにできなかった理由）に入れる。
+# 守ること: 増やす分は残りからだけ出し、OS・ES・Neo4j・OCR の値は変えない。
+mem_budget_fix_lo() {
+  local want sum fit
+  MB_LO_WANTED=""; MB_LO_RAISED=0; MB_LO_NOTE=""
+  [ -n "${SHERPA_LEGACY_MEMORY_FIXED:-}" ] || return 0
+  # 下限の 2048 は、割り当てを読む mem_guard の下限と同じ
+  _mb_setting SHERPA_LEGACY_MEMORY_FIXED "$SHERPA_LEGACY_MEMORY_FIXED" 2048 || return 0
+  want="$MB_PARSED"
+  if [ "$want" -gt 6144 ]; then
+    want=6144
+    MB_LO_NOTE="LibreOffice 1 本の指定は 6144MB までのため 6144MB として扱いました"
+  fi
+  MB_LO_WANTED="$want"
+  sum=$((MB_LO + MB_REST))
+  fit="$want"
+  if [ "$want" -gt "$MB_LO" ]; then
+    [ "$fit" -gt $((sum - 4096)) ] && fit=$((sum - 4096))
+    [ "$fit" -gt $((sum / 2)) ] && fit=$((sum / 2))
+    [ "$fit" -lt "$MB_LO" ] && fit="$MB_LO"
+  fi
+  if [ "$fit" -lt "$want" ]; then
+    MB_LO_NOTE="${MB_LO_NOTE:+${MB_LO_NOTE}。}LibreOffice 1 本 ${want}MB の希望をメモリの余力が足りないため ${fit}MB にしました"
+    if [ "$fit" -lt 2048 ]; then
+      MB_LO_NOTE="${MB_LO_NOTE}（変換に要る下限を下回るため、実行時は 2048MB 以上の上限で動きます）"
+    fi
+  fi
+  if [ "$fit" -gt "$MB_LO" ]; then MB_LO_RAISED=1; fi
+  MB_LO="$fit"
+  MB_REST=$((sum - fit))
   return 0
 }
 
@@ -339,11 +380,18 @@ mem_budget_compute_lo() {
   [ -z "$want" ] && want=4
   [ "$want" -lt 1 ] && want=1
   MB_LO_WORKERS=1
+  # 増やしたときは MB_LO の 1 本を本体の分とし、先変換は 1 本目から残りで賄う
+  if [ "$MB_LO_RAISED" = 1 ]; then MB_LO_WORKERS=0; fi
   left="$MB_REST"
   while [ "$MB_LO" -gt 0 ] && [ "$MB_LO_WORKERS" -lt "$want" ] && [ $((left - MB_LO)) -ge 4096 ]; do
     MB_LO_WORKERS=$((MB_LO_WORKERS + 1))
     left=$((left - MB_LO))
   done
+  if [ "$MB_LO_WORKERS" = 0 ]; then
+    MB_LO_NOTE="${MB_LO_NOTE:+${MB_LO_NOTE}。}LibreOffice の先変換はメモリの余力が足りないため行いません（本体が 1 件ずつ変換します）"
+  elif [ -n "$MB_LO_WANTED" ] && [ "$MB_LO_WORKERS" -lt "$want" ]; then
+    MB_LO_NOTE="${MB_LO_NOTE:+${MB_LO_NOTE}。}LibreOffice の先変換は ${want}本の希望をメモリの余力に合わせて ${MB_LO_WORKERS}本にしました"
+  fi
   MB_LO_BATCH=64
   return 0
 }
@@ -373,8 +421,11 @@ mem_budget_line() {
   awk -v mode="${1:-}" -v t="$MB_TOTAL" -v os="$MB_OS" -v esh="$MB_ES_HEAP" -v esl="$MB_ES_LIMIT" \
       -v nh="$MB_NEO_HEAP" -v np="$MB_NEO_PC" -v tx="$MB_NEO_TX" -v nf="$MB_NEO_HEAP_FIXED$MB_NEO_PC_FIXED$MB_NEO_TX_FIXED" -v note="$MB_NEO_NOTE" \
       -v lo="$MB_LO" -v lw="$MB_LO_WORKERS" -v lb="$MB_LO_BATCH" -v ocr="$MB_OCR" -v rest="$MB_REST" -v ov="$MB_OCR_OVERRIDDEN" \
-      -v of="$MB_OCR_FIXED" -v basis="$MB_OCR_BASIS" -v w="$MB_OCR_WORKERS" -v wm="$MB_OCR_WORKERS_MEM" -v ww="$MB_OCR_WORKERS_WANTED" -v au="${MB_OCR_AUTO:-0}" 'BEGIN{
-    nfx = (nf != "000" ? "（設定値あり）" : "")
+      -v of="$MB_OCR_FIXED" -v basis="$MB_OCR_BASIS" -v w="$MB_OCR_WORKERS" -v wm="$MB_OCR_WORKERS_MEM" -v ww="$MB_OCR_WORKERS_WANTED" -v au="${MB_OCR_AUTO:-0}" \
+      -v lwant="$MB_LO_WANTED" -v lr="$MB_LO_RAISED" -v lnote="$MB_LO_NOTE" 'BEGIN{
+    lot = (lwant != "" && lo + 0 == lwant + 0 ? "（指定値）" : "")
+    lcut = (lnote != "" ? "。" lnote : "")
+    nfx =(nf != "000" ? "（設定値あり）" : "")
     ig = (note != "" ? "。読めないため無視した設定: " note "（4g・4096m のように単位を付けてください）" : "")
     txs = (tx == 0 ? "無制限" : sprintf("%.1f", tx/1024))
     tag = (ov ? "（設定値で絞った）" : (of ? "（指定値）" : (basis == "model_small" ? "（軽い設定）" : "")))
@@ -384,12 +435,16 @@ mem_budget_line() {
     low = (rest < 4096 ? "。残りが少ないため、メモリを増やすか OCR を止めてください" : "")
     lwn = (lw > 1 ? sprintf("×%d本", lw) : "")
     lws = (lw > 1 ? sprintf("うち LibreOffice の 2 本目から %.1f。", lo * (lw - 1) / 1024) : "")
+    if (lr + 0) {
+      lwn = (lw > 0 ? sprintf("・先変換 %d本", lw) : "・先変換なし")
+      lws = (lw > 0 ? sprintf("うち LibreOffice の先変換に %.1f。", lo * lw / 1024) : "")
+    }
     if (mode == "--warnings") {
-      if (cut low ig != "") print "注意: " substr(cut low ig, length("。") + 1)
+      if (cut lcut low ig != "") print "注意: " substr(cut lcut low ig, length("。") + 1)
       exit
     }
-    printf "メモリの割り振り: 全体 %.1fGB・OS %.1f・ES ヒープ %.2f（上限 %.2f）・Neo4j ヒープ %.1f＋キャッシュ %.1f・書き込み上限 %s%s・LibreOffice %.1f%s（1 回に渡す原本 %dMB まで）・OCR 上限 %.1f%s%s・残り %.1fGB（%sWeb・取り込みワーカー・LibreOffice・PostgreSQL の目安）%s%s%s\n",
-      t/1024, os/1024, esh/1024, esl/1024, nh/1024, np/1024, txs, nfx, lo/1024, lwn, lb, ocr/1024, tag, cnt, rest/1024, lws, cut, low, ig }'
+    printf "メモリの割り振り: 全体 %.1fGB・OS %.1f・ES ヒープ %.2f（上限 %.2f）・Neo4j ヒープ %.1f＋キャッシュ %.1f・書き込み上限 %s%s・LibreOffice %.1f%s%s（1 回に渡す原本 %dMB まで）・OCR 上限 %.1f%s%s・残り %.1fGB（%sWeb・取り込みワーカー・LibreOffice・PostgreSQL の目安）%s%s%s%s\n",
+      t/1024, os/1024, esh/1024, esl/1024, nh/1024, np/1024, txs, nfx, lo/1024, lot, lwn, lb, ocr/1024, tag, cnt, rest/1024, lws, cut, lcut, low, ig }'
 }
 
 # OCR の CPU の割り振りを 1 行で。CPU の数が取れないときは割り振らない旨を出す。
@@ -434,9 +489,9 @@ mem_budget_resources() {
 }
 
 mem_budget_json() {
-  printf '{"total_mb":%s,"host_mb":%s,"docker_mb":%s,"total_source":"%s","os_mb":%s,"es_heap_mb":%s,"es_limit_mb":%s,"neo4j_heap_mb":%s,"neo4j_pagecache_mb":%s,"neo4j_tx_memory_mb":%s,"libreoffice_mb":%s,"libreoffice_bytes":%s,"libreoffice_workers":%s,"libreoffice_batch_mb":%s,"ocr_limit_mb":%s,"ocr_limit_basis":"%s","ocr_overridden":%s,"ocr_fixed":%s,"ocr_workers":%s,"ocr_workers_wanted":%s,"ocr_workers_auto":%s,"rest_mb":%s,"host_cpus":%s,"docker_cpus":%s,"cpu_total":%s,"ocr_cpus":%s,"ocr_threads":%s,"ocr_workers_by_memory":%s}\n' \
+  printf '{"total_mb":%s,"host_mb":%s,"docker_mb":%s,"total_source":"%s","os_mb":%s,"es_heap_mb":%s,"es_limit_mb":%s,"neo4j_heap_mb":%s,"neo4j_pagecache_mb":%s,"neo4j_tx_memory_mb":%s,"libreoffice_mb":%s,"libreoffice_bytes":%s,"libreoffice_wanted_mb":%s,"libreoffice_raised":%s,"libreoffice_workers":%s,"libreoffice_batch_mb":%s,"ocr_limit_mb":%s,"ocr_limit_basis":"%s","ocr_overridden":%s,"ocr_fixed":%s,"ocr_workers":%s,"ocr_workers_wanted":%s,"ocr_workers_auto":%s,"rest_mb":%s,"host_cpus":%s,"docker_cpus":%s,"cpu_total":%s,"ocr_cpus":%s,"ocr_threads":%s,"ocr_workers_by_memory":%s}\n' \
     "$MB_TOTAL" "${MB_HOST:-null}" "${MB_DOCKER:-null}" "${MB_TOTAL_SOURCE:-host}" "$MB_OS" "$MB_ES_HEAP" "$MB_ES_LIMIT" \
-    "$MB_NEO_HEAP" "$MB_NEO_PC" "$MB_NEO_TX" "$MB_LO" "$((MB_LO * 1048576))" "$MB_LO_WORKERS" "$MB_LO_BATCH" "$MB_OCR" "$MB_OCR_BASIS" "$([ "$MB_OCR_OVERRIDDEN" = 1 ] && echo true || echo false)" \
+    "$MB_NEO_HEAP" "$MB_NEO_PC" "$MB_NEO_TX" "$MB_LO" "$((MB_LO * 1048576))" "${MB_LO_WANTED:-null}" "$([ "$MB_LO_RAISED" = 1 ] && echo true || echo false)" "$MB_LO_WORKERS" "$MB_LO_BATCH" "$MB_OCR" "$MB_OCR_BASIS" "$([ "$MB_OCR_OVERRIDDEN" = 1 ] && echo true || echo false)" \
     "$([ "$MB_OCR_FIXED" = 1 ] && echo true || echo false)" "$MB_OCR_WORKERS" "$MB_OCR_WORKERS_WANTED" "$([ "${MB_OCR_AUTO:-0}" = 1 ] && echo true || echo false)" "$MB_REST" "${MB_HOST_CPUS:-null}" "${MB_DOCKER_CPUS:-null}" \
     "${MB_CPU_TOTAL:-null}" "${MB_OCR_CPUS:-null}" "${MB_OCR_THREADS:-null}" "$MB_OCR_WORKERS_MEM"
 }

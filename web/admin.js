@@ -176,13 +176,36 @@ async function folders(update,history){
   if(history)tasks.push(...data.worlds.map(history));
   await Promise.all(tasks);
 }
+function countText(done,total){
+  if(!Number.isFinite(done))return '';
+  const n=v=>v.toLocaleString('ja-JP');
+  return total>0&&done>=0&&done<=total?n(done)+' / '+n(total)+' 件（残り '+n(total-done)+' 件）':n(done)+' 件処理済み（総数は未確定）';
+}
+// step と親 stage は数える単位が違うため、親の件数で代用するときは「工程全体」と明示する。
+function runningCount(w){
+  if(!w.ingest_active)return '—';
+  const p=w.running_progress;
+  if(!p)return '最初の報告待ち';
+  const stage=countText(p.done,p.total);
+  if(!p.step_label)return stage||'件数の報告なし';
+  return countText(p.step_done,p.step_total)||(stage?'工程全体 '+stage:'件数の報告なし');
+}
+function reportedAt(w){
+  if(!w.ingest_active)return '—';
+  const at=w.running_progress?.updated_at;
+  return Number.isNaN(Date.parse(at))?'報告なし':Sherpa.fmtDateTime(at);
+}
+const progressTable=(name,rows,empty)=>table([name,'状態','処理段階','今の作業の件数','進捗の最終報告',
+  '利用可（前回集計）','確認済み（前回集計）','読み取り失敗（記録済み）','OCR 残り','取り込みの最終更新'],rows.map(progress),empty);
 function progress(w){
   const o=w.ocr_remaining;
   const left=o?.counted?o.scan_pages+o.embedded_images:null;
   const p=w.running_progress;
-  const remaining=p?.total!=null&&p?.done!=null?Math.max(0,p.total-p.done):null;
+  // 集計が無いとき API は件数を 0 で補うため、実測の 0 件と区別する。
+  const counted=n=>w.counts_as_of?n:null;
   return [w.label||w.world_id,w.pending?'確認中':w.unavailable?'取得失敗':w.source_reachable===false?'参照元に接続できません（最終記録を表示）':w.ingest_active?'処理中':w.last_run_interrupted?'中断':w.last_run_status||'記録なし',
-    [p?.stage_label,p?.step_label].filter(Boolean).join(' ・ ')||'—',remaining,w.indexed,w.scanned,w.failed_files?.total??w.office_failed,o?.enabled===false?'停止中':left,w.last_synced_at];
+    [p?.stage_label,p?.step_label].filter(Boolean).join(' ・ ')||'—',runningCount(w),reportedAt(w),counted(w.indexed),counted(w.scanned),
+    w.failed_files?.total??counted(w.office_failed),o?.enabled===false?'停止中':left,Sherpa.fmtDateTime(w.last_synced_at)||null];
 }
 async function dashboard(root){
   const results=Array.from({length:3},()=>({status:'pending'}));
@@ -216,7 +239,7 @@ function drawDashboard(root,results){
     '<div class="adm-grid">'+card('サーバーのメモリ',server?.memory_used,server?.memory_total)+card('CPU',server?.cpu_pct,100,pct)+
     card('ディスク',server?.disk_used,server?.disk_total)+card('実行中の回答',r?.workers?.find(w=>w.id==='answer')?.active,null,x=>x==null?'未計測':x+'件')+'</div>'+
     '<div class="adm-row">Slouch　CPU '+pct(r?.app?.cpu_pct)+'　メモリ '+bytes(r?.app?.memory_used)+link('resources','リソースの詳細')+'</div>'+
-    box('取り込みと OCR',table(['登録フォルダ','状態','処理段階','段階の残り','利用可','確認済み','読み取り失敗','OCR 残り','最終更新'],(worlds||[]).map(progress),worlds?'未登録':results[2].status==='pending'?'確認中':'取得失敗'),link('jobs','処理状況の詳細'))+
+    box('取り込みと OCR',progressTable('登録フォルダ',worlds||[],worlds?'未登録':results[2].status==='pending'?'確認中':'取得失敗'),link('jobs','処理状況の詳細'))+
     box('サービスとワーカー',table(['対象','状態','詳細'],[
       ...services.map(c=>[c.label,c.ok?'正常':c.impact==='none'?'未設定・停止':'確認が必要',c.detail||'—']),
       ...(r?.workers||[]).map(w=>[w.label,({ok:'正常',ng:'異常',incomplete:'未確認',skipped:'対象外'})[w.status],w.reason])
@@ -348,6 +371,30 @@ function failurePanel(w,runs){
   input.oninput=select.onchange=update;update();
   return panel;
 }
+const jobsSummary=rows=>box('資料フォルダ別の処理',progressTable('名前',rows,'未登録'),link('folders','ファイル一覧へ'));
+const jobsWorkers=snapshot=>box('取り込みと OCR の稼働状況',table(['対象','状態'],
+  (snapshot?.workers||[]).filter(w=>['ocr','ingest'].includes(w.id)).map(w=>[w.label,w.reason]),'未確認'),link('resources','リソース'));
+const filteringJobs=root=>[...root.querySelectorAll('input,select')].some(el=>el.value&&el.value!=='0');
+// 縦は #screen の親の main、横は表を囲む adm-box がスクロールする。
+const readingJobs=root=>root.contains(document.activeElement)||root.parentElement.scrollTop>0||
+  [...root.querySelectorAll('.adm-box')].some(el=>el.scrollLeft>0);
+// 絞り込みの入力・フォーカス・スクロール位置を保つため、表だけを差し替える。
+async function refreshJobs(root){
+  const [summary,workers]=root.children;
+  const swap=(area,html)=>{
+    const next=document.createElement('div');
+    next.innerHTML=html;
+    const old=area.querySelector('table');
+    if(old)old.replaceWith(next.querySelector('table'));
+    else area.replaceChildren(...next.childNodes);
+  };
+  let rows=[];
+  const results=await Promise.allSettled([
+    folders(latest=>{rows=latest;}).then(()=>swap(summary,jobsSummary(rows))),
+    AdminOps.measureResources().then(snapshot=>swap(workers,jobsWorkers(snapshot)))
+  ]);
+  if(results.some(x=>x.status==='rejected'))throw Error();
+}
 async function jobs(root){
   const summary=document.createElement('div'),workers=document.createElement('div'),history=document.createElement('div');
   summary.append(loading('資料フォルダを確認しています…'));
@@ -356,7 +403,7 @@ async function jobs(root){
   const panels=new Map();
   const update=rows=>{
     if(!root.isConnected)return;
-    summary.innerHTML=box('資料フォルダ別の処理',table(['名前','状態','処理段階','段階の残り','利用可','確認済み','読み取り失敗','OCR 残り','最終更新'],rows.map(progress),'未登録'),link('folders','ファイル一覧へ'));
+    summary.innerHTML=jobsSummary(rows);
     for(const w of rows){
       const section=panels.get(w.world_id);
       if(!section||section.pending||w.pending||section.complete)continue;
@@ -386,7 +433,7 @@ async function jobs(root){
   }).catch(()=>{summary.textContent='資料フォルダを取得できませんでした。';});
   const resourceTask=AdminOps.measureResources().then(snapshot=>{
     if(!root.isConnected)return;
-    workers.innerHTML=box('取り込みと OCR の稼働状況',table(['対象','状態'],(snapshot?.workers||[]).filter(w=>['ocr','ingest'].includes(w.id)).map(w=>[w.label,w.reason]),'未確認'),link('resources','リソース'));
+    workers.innerHTML=jobsWorkers(snapshot);
   }).catch(()=>{workers.textContent='稼働状況を取得できませんでした。';});
   await Promise.all([rowsTask,resourceTask]);
 }
@@ -433,9 +480,14 @@ async function openPage(){
   let busy=false;
   const render=async(automatic=false)=>{
     if(busy||!root.isConnected)return;
-    if(automatic&&id==='jobs'&&root.querySelector('[data-results]')&&
-        (root.contains(document.activeElement)||[...root.querySelectorAll('input,select')].some(el=>el.value&&el.value!=='0'))){
-      tools.querySelector('time').textContent='絞り込み中は手動で更新できます';
+    if(automatic&&id==='jobs'&&root.childElementCount&&(filteringJobs(root)||readingJobs(root))){
+      const time=tools.querySelector('time'),reason=filteringJobs(root)?'絞り込み中':'閲覧中';
+      busy=true;
+      try{
+        await refreshJobs(root);
+        time.textContent='最終更新 '+new Date().toLocaleTimeString('ja-JP')+'（'+reason+'：失敗一覧と履歴は手動で更新）';
+      }catch{time.textContent='一部を自動更新できませんでした。取得できない項目は前回の値です。';}
+      finally{busy=false;}
       return;
     }
     busy=true;

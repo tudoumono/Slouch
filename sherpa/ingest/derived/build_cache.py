@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from ... import json_io
-from . import build_run, conv_cache
+from . import base, build_run, conv_cache
 
 
 def _conv_cache_store_if_eligible(run: build_run._BuildRun, fs: build_run._FileState) -> None:
@@ -21,13 +21,26 @@ def _conv_cache_store_if_eligible(run: build_run._BuildRun, fs: build_run._FileS
     rep_delta = build_run._conv_cache_rep_delta(run, fs.conv_cache_rep_before)
     if any(rep_delta.get(k) for k in conv_cache._CONV_CACHE_FAILED_DELTA_KEYS):
         return
+    if not _source_unchanged(run, fs):
+        base._log.info("変換中に原本が変わったため、変換結果キャッシュへ保存しません: %s", fs.rel)
+        return
     rep_delta["human_md_sig"] = fs.human_md_sig_for_rel
     conv_cache._conv_cache_store(
         run.conv_cache_root, fs.rel, fs.conv_cache_key, rep_delta, run.dr, run.dr_rag, run.dr_ir,
         content_hash=fs.conv_cache_content_hash, pipeline_sig=fs.conv_cache_sig_for_rel, source_ext=fs.ext)
 
 
-def _source_key(run: build_run._BuildRun, rp: Path, rel: str) -> str | None:
+def _source_unchanged(run: build_run._BuildRun, fs: build_run._FileState) -> bool:
+    """保存に使うパス鍵と内容ハッシュが、どちらも今の原本のものか。"""
+    from .. import md_prefetch
+    if _source_key(run, fs.rp, fs.rel) != fs.conv_cache_key:
+        return False
+    memo = run.content_hash_memo.get(fs.rel)
+    # 先読みの計画で取ったハッシュは鍵より古いことがあるため、鍵とは別に確かめる
+    return memo is None or memo == (md_prefetch.source_stat(fs.rp), fs.conv_cache_content_hash)
+
+
+def _source_key(run:build_run._BuildRun, rp: Path, rel: str) -> str | None:
     """この回の署名で作る一次のパス鍵。"""
     return conv_cache._conv_cache_source_key(rp, run.conv_cache_pipeline_sig)
 

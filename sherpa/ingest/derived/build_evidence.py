@@ -22,8 +22,12 @@ def _generate_evidence(
     precomputed_evidence=None,
     prerendered=None,
     precomputed_error: BaseException | None = None,
+    assets_ready: bool = False,
 ) -> str | None:
-    """1 ファイルの Evidence IR と RAG 表現（rag.md・rag_chunks・context）を書き、rag.md の本文を返す（書けなければ None）。"""
+    """1 ファイルの Evidence IR と RAG 表現（rag.md・rag_chunks・context）を書き、rag.md の本文を返す（書けなければ None）。
+
+    `assets_ready`＝素材は子が取り出し済み（画像を親で復号し直さない）。
+    """
     actual = extraction_path or rp
     display_report: dict = {}
     written, extracted_evidence = _write_evidence_ir(
@@ -41,7 +45,8 @@ def _generate_evidence(
         if isinstance(profile, dict) and isinstance(profile.get("profile_hash"), str):
             run.office_display_profiles[profile["profile_hash"]] = profile
         _merge_provenance_metadata(run.dr / (rel + ".md"), {"office_display": display_report})
-    return _write_rag(run, rp, rel, actual, extracted_evidence, prebuilt_evidence=prebuilt_evidence, prerendered=prerendered)
+    return _write_rag(run, rp, rel, actual, extracted_evidence, prebuilt_evidence=prebuilt_evidence,
+                      prerendered=prerendered, assets_ready=assets_ready)
 
 
 def _write_evidence_ir(
@@ -93,7 +98,7 @@ def _write_evidence_ir(
 
 def _write_rag(
     run: build_run._BuildRun, rp: Path, rel: str, actual: Path, extracted_evidence, *,
-    prebuilt_evidence, prerendered,
+    prebuilt_evidence, prerendered, assets_ready: bool = False,
 ) -> str | None:
     """RAG 表現（rag.md・rag_chunks・context）を書き、rag.md の本文を返す。描画に失敗したら失敗の知らせへ縮退する。"""
     from ..doc_context import storage
@@ -107,7 +112,8 @@ def _write_rag(
             if prerendered is not None:
                 figure_drops = prerendered.figure_drops
             else:
-                evidence_build._extract_evidence_assets(rp, actual, extracted_evidence, assets_dir, rel)
+                if not assets_ready:
+                    evidence_build._extract_evidence_assets(rp, actual, extracted_evidence, assets_dir, rel)
                 observation_set, figure_texts = evidence_build.build_observation_inputs(
                     extracted_evidence, rel, assets_dir, figure_drops)
             run.pending_meta.clear()

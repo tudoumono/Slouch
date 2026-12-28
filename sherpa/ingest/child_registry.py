@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import os
+import signal
 import subprocess
 import threading
 import time
@@ -67,17 +68,20 @@ def unregister(pid: int) -> None:
         _log.debug("子プロセスの控えの削除に失敗しました（best-effort）", exc_info=True)
 
 
-def guard_parent(parent_pid: int) -> None:
+def guard_parent(parent_pid: int, *, mode: str = "pid") -> None:
     """先読みの子の初期化。控えを置き、親（`parent_pid`）が変わったら（＝親が消えたら）自分で終わる見張りを始める。
 
+    `mode="group"`＝自分のプロセスグループを作った子。グループごと終わる。
     Linux の prctl(PR_SET_PDEATHSIG) は macOS に無く、親の「スレッド」の終了でも発火するため使わない。
     """
-    register(os.getpid(), mode="pid", owner=parent_pid)
+    register(os.getpid(), mode=mode, owner=parent_pid)
 
     def _watch() -> None:
         while True:
             time.sleep(WATCH_SEC)
             if os.getppid() != parent_pid:
+                if mode == "group":
+                    os.killpg(0, signal.SIGKILL)
                 os._exit(1)
 
     threading.Thread(target=_watch, daemon=True, name="sherpa-parent-guard").start()

@@ -66,11 +66,61 @@ function requestStatus(world_id) {
   return request;
 }
 
+// 行ごとの追跡（world_id → {seq, timer, failures}）。次の確認の予約は資料フォルダごとに 1 つだけ持つ。
+const _statFollows = new Map();
+function followStat(world_id, delay) {
+  const follow = _statFollows.get(world_id);
+  if (!follow) return;
+  loadWorkerBanner();
+  clearTimeout(follow.timer);
+  follow.timer = setTimeout(() => { follow.timer = null; loadStat(world_id); }, delay);
+}
+
+// 受け付けた run（world_id → {runId, left}）。受付直後の `/status` にはまだ現れないことがあるため、現れるまで有限回だけ追う。
+// 使い切っても記録は残し、`loadStat` が再確認のボタンを出す。
+const _acceptedRuns = new Map(), _ACCEPTED_POLLS = 20;
+function expectIngestRun(world_id, runId) {
+  if (runId == null) return;
+  _acceptedRuns.set(world_id, { runId, left: _ACCEPTED_POLLS });
+  _runningWorldIds.add(world_id);
+}
+function rearmAcceptedRuns() { for (const accepted of _acceptedRuns.values()) accepted.left = _ACCEPTED_POLLS; }
+function awaitingIngestRun(world_id, s) {
+  const accepted = _acceptedRuns.get(world_id);
+  if (!accepted) return false;
+  const finished = s.last_run_id >= accepted.runId && !['queued', 'extracting'].includes(s.last_run_status);
+  if (s.ingest_active === true || finished) { _acceptedRuns.delete(world_id); return false; }
+  return accepted.left-- > 0;
+}
+
+// `/status` が 404 で一覧を同期し直した資料フォルダ。`/worlds` に残り続けても同期が繰り返されないよう、1 回で止める。
+const _missingResynced = new Set();
+
+function forgetIngestWorld(world_id) {
+  clearTimeout(_statFollows.get(world_id)?.timer);
+  _statFollows.delete(world_id);
+  _acceptedRuns.delete(world_id);
+  _runningWorldIds.delete(world_id);
+  _statusAlerts.delete(world_id);
+}
+
+async function refreshPreviewAfterIngest() {
+  await loadPreviewInOrder();
+  if (embeddedFolders && !$('tab-setup').hidden) $('chk-btn').click();
+}
+
 async function loadStat(world_id) {                   // 各行の状況を非同期で表示（実行中は自己ポーリング）
   const el = document.querySelector(`[data-stat="${world_id}"]`);
-  if (!el) return;
+  if (!el || _accessLost) return;
+  if (!_statFollows.has(world_id)) _statFollows.set(world_id, { seq: 0, timer: null, failures: 0 });
+  const follow = _statFollows.get(world_id), seq = ++follow.seq;
+  clearTimeout(follow.timer);
+  // 後から始めた確認がある・行が作り直された場合は捨てる（続きは新しい確認の側が受け持つ）。
+  const stale = () => _accessLost || seq !== follow.seq || !el.isConnected;
   try {
     const s = await requestStatus(world_id);
+    if (stale()) return;
+    _missingResynced.delete(world_id);
     const detailOpen = el.dataset.reopen === '1' || !!el.querySelector('details.adv[open]');   // 読み直しで詳細（失敗の一覧）を閉じない
     delete el.dataset.reopen;
     const asOf = s.counts_as_of || s.last_synced_at;
@@ -97,26 +147,34 @@ async function loadStat(world_id) {                   // 各行の状況を非�
         graph.disabled = running || s.source_reachable === false || !!row.querySelector('[data-source-recheck]');
       }
     }
-    if (running) _runningWorldIds.add(world_id);
-    else if (_runningWorldIds.delete(world_id) && embeddedFolders && $('version').value === world_id) {
-      await load();
-      if (!$('tab-setup').hidden) $('chk-btn').click();
+    const following = awaitingIngestRun(world_id, s) || running;
+    if (!following && _acceptedRuns.has(world_id)) {
+      el.insertAdjacentHTML('beforeend', `<p class="danger">受け付けた処理の状況を確認できません。${_INGEST_RECHECK_HTML}</p>`);
     }
+    if (following) _runningWorldIds.add(world_id);
+    else if (_runningWorldIds.delete(world_id) && $('version').value === world_id) refreshPreviewAfterIngest();   // 下段の件数も完了後のものにする
     _updatePickbtnState();
-    if (running) { loadWorkerBanner(); setTimeout(() => loadStat(world_id), 3000); }   // 実行中の間だけ数秒間隔で追跡
+    follow.failures = 0;
+    if (following) followStat(world_id, _INGEST_POLL_MS);   // 実行中の間だけ数秒間隔で追跡
   } catch (e) {
+    if (stale()) return;
+    if (isAccessError(e)) { loseAccess(); return; }
     if (e && e.status === 404) {          // 削除完了＝world 行自体が消えた（一覧側の表示を戻す）
-      _runningWorldIds.delete(world_id);
-      _statusAlerts.delete(world_id);
+      forgetIngestWorld(world_id);
       renderNoticeCenter();
       _updatePickbtnState();
+      if (_missingResynced.has(world_id)) {
+        el.innerHTML = `<span class="danger">一覧にある資料フォルダの状況が見つかりません: ${esc(e.message)}</span>${_INGEST_RECHECK_HTML}`;
+        return;
+      }
+      _missingResynced.add(world_id);
       reloadAll();
       return;
     }
-    el.innerHTML = `<span class="muted">状況を取得できません: ${esc(e.message)}</span>`;
-    // 404 以外の一時的な失敗（ネットワーク瞬断等）でポーリングを止めると、実行中と分かっている world_id が `_runningWorldIds` に残ったまま更新されず、pickbtn が「取り込み実行中」で固まる。
-    // 既知の実行中 world だけ同じ3秒間隔で継続する（恒久的な失敗を無限リトライしない）。
-    if (_runningWorldIds.has(world_id)) { loadWorkerBanner(); setTimeout(() => loadStat(world_id), 3000); }
+    // 初回の失敗では実行中かどうかも分からない。ここで止めると画面を開き直すまで件数が動かないため、実行中と分かっているかによらず取り直す。
+    const retry = ++follow.failures <= _INGEST_READ_RETRIES;
+    el.innerHTML = `<span class="muted">状況を取得できません: ${esc(e.message)}</span>${retry ? '' : _INGEST_RECHECK_HTML}`;
+    if (retry) followStat(world_id, ingestRetryDelay(follow.failures));
   }
 }
 
@@ -133,6 +191,7 @@ async function removeWorld(world_id) {
     // 削除も即受付・派生物wipeは背景で継続する。行の「削除中」表示は loadStat のポーリングが示し、完了（world 行が消えて status が 404 になる）を検知すると一覧を自動で再同期する。
     const res = await api('DELETE', `/worlds/${encodeURIComponent(world_id)}`);
     $('listmsg').textContent = res.note;
+    expectIngestRun(world_id, res.run_id);
     loadStat(world_id);
   } catch (e) {
     $('listmsg').innerHTML = `<span class="danger">削除できません: ${esc(e.message)}</span>`;
@@ -157,6 +216,7 @@ async function refresh(world_id, choice) {
     const res = await api('POST', `/worlds/${encodeURIComponent(world_id)}/refresh${suffix}`);
     $('listmsg').innerHTML = `✓ ${esc(res.note)}`;
     // 更新受付後は下段も再同期し、対象の資料フォルダの状況を表示する。
+    expectIngestRun(world_id, res.run_id);
     reloadAll(world_id);
   } catch (e) {
     if (!choice && !ask && e.message.includes('埋め込みの費用を確認') && confirm(costPrompt)) {
@@ -202,7 +262,7 @@ async function fileState(world_id) {
     }
     out.insertAdjacentHTML('beforeend', '<div class="muted" style="margin-top:6px">一覧に反映しました。意味での検索と影響の分析に使うには「資料を取り込む」を押してください。'
       + (d.changed_total ? '内容が変わったファイルは一覧の行には出していません。' : '') + `${d.note ? esc(d.note) : ''}</div>`);
-    if (d.added_total || d.removed_total) load();
+    if (d.added_total || d.removed_total) loadPreviewInOrder();
   } catch (e) {
     out.innerHTML = `<span class="danger">ファイル一覧を更新できません: ${esc(e.message)}</span>`;
   } finally {
@@ -234,7 +294,8 @@ async function reconvertFile(world_id, rel, btn) {
   }
   try {
     // 即受付・読み取り直しは背景で続く。進み具合と終わったあとの一覧（直ったものは消える）は loadStat のポーリングが示す。
-    await api('POST', `/worlds/${encodeURIComponent(world_id)}/reconvert`, { rel });
+    const res = await api('POST', `/worlds/${encodeURIComponent(world_id)}/reconvert`, { rel });
+    expectIngestRun(world_id, res.run_id);
   } catch (e) {
     $('listmsg').innerHTML = `<span class="danger">読み取り直せません: ${esc(e.message)}</span>`;
     if (btn) {

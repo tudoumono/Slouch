@@ -184,6 +184,8 @@ $('infinity-status')?.addEventListener('click', (e) => {
   if (btn) retryOcrFollowup(btn);
 });
 
+// 読み込みは 1 本ずつ順に行うため、応答の無い 1 本が後続を止め続けないようにする。資料が多いと正常でも遅いので長めにとる。
+const _PREVIEW_TIMEOUT_MS = 120000;
 async function load() {
   if (_accessLost) return;
   const world = $('version').value;
@@ -200,7 +202,7 @@ async function load() {
   $('tree').innerHTML = _LOADING_INLINE;
   $('rows').innerHTML = `<tr><td colspan="5">${_LOADING_INLINE}</td></tr>`;
   try {
-    const pv = await getJSON(`/ingest/preview?world=${encodeURIComponent(world)}`);
+    const pv = await api('GET', `/ingest/preview?world=${encodeURIComponent(world)}`, undefined, { timeoutMs: _PREVIEW_TIMEOUT_MS });
     if (_accessLost) return;
     _pv = pv;
     _rules = rulesMap(_pv.path_rules);

@@ -236,6 +236,18 @@ def _metafile_pass() -> bool:
     return False
 
 
+def _activate_registered_ocr(beat: _Beat) -> None:
+    """見本専用の OCR を通常へ切り替える。確認に失敗しても、続く検索への反映は止めない。"""
+    try:
+        from . import ocr_activation
+        ocr_activation.activate_registered(
+            on_start=lambda world: beat.set_state("running", world=world, label="OCR の切り替え"),
+            should_stop=_terminate.is_set)
+    except Exception as e:
+        _log.warning("OCR の自動の切り替えを確認できませんでした（次回に再確認）: %s。"
+                     "続く場合はアプリのフォルダで make up を実行してください", type(e).__name__)
+
+
 def _ocr_followup_pass(version: str | None, beat: _Beat) -> float:
     """公開した OCR の検索への反映を 1 区切り進め、次に行うまでの秒数を返す。待っている・実行中の取り込みがあれば進めない。"""
     from . import ocr_followup
@@ -248,6 +260,7 @@ def _ocr_followup_pass(version: str | None, beat: _Beat) -> float:
     try:
         if _should_stop():
             return ocr_followup.IDLE_SEC
+        _activate_registered_ocr(beat)
         return ocr_followup.run_pass(
             should_stop=_should_stop, on_start=lambda world: beat.set_state("running", world=world, label="OCR の検索への反映"))
     except Exception as e:

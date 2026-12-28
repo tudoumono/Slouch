@@ -206,7 +206,7 @@ def test_old_sample_success_cannot_confirm_japanese(engine, expected):
 
 def test_samples_only_heartbeat_never_promises_original_reads(monkeypatch):
     from sherpa.parts.read.kb_tools import page_ocr
-    from sherpa import ops_resources
+    from sherpa import ocr_activation_notice, ops_resources
 
     worker_id = uuid.uuid4().hex
     profile = "sha256:" + uuid.uuid4().hex * 2
@@ -219,7 +219,14 @@ def test_samples_only_heartbeat_never_promises_original_reads(monkeypatch):
         heartbeat("idle")
         assert page_ocr._availability(profile) == "ocr_worker_unavailable"
         summary = ocr_jobs.worker_availability_summary(profile)
-        assert not summary["available"] and "make up" in ops_resources.ocr_state(True, summary)[1]
+        assert not summary["available"]
+        monkeypatch.setattr(ocr_activation_notice, "list_worlds_db", lambda **_: [])
+        status, message = ops_resources.ocr_state(True, summary)
+        assert status == "ok" and "自動で切り替わります" in message and "make up" not in message
+        monkeypatch.setattr(ocr_activation_notice, "list_worlds_db",
+                            lambda **_: [{"world_id": "demo-a", "last_sig": "sig-a"}])
+        status, message = ops_resources.ocr_state(True, summary)
+        assert status == "ng" and "make up" in message and "自動で切り替わります" not in message
         heartbeat("stopping")
         assert not ocr_jobs.worker_availability_summary(profile)["workers"]
         monkeypatch.setenv("SHERPA_OCR_SAMPLES_ONLY", "0")
