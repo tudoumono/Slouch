@@ -42,7 +42,7 @@ def test_top_level_names_have_exactly_one_home():
         for name in _top_level_names(_DIR / f"{m}.py"):
             assert homes.setdefault(name, m) == m, f"{name} が {homes[name]} と {m} の両方にある"
     assert {name for name, m in homes.items() if m == "conv_cache_integrity"} == _INTEGRITY_NAMES
-    assert len(homes) == 288   # `conv_cache_integrity` の 17・ほかのモジュール 271
+    assert len(homes) == 301   # `conv_cache_integrity` の 17・ほかのモジュール 284
     loaded = {m: importlib.import_module(f"sherpa.ingest.derived.{m}") for m in _MODULES}
     for name, owner in homes.items():
         others = [m for m, module in loaded.items() if m != owner and name in vars(module)]

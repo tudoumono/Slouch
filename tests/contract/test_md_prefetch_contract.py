@@ -5,6 +5,9 @@
 """
 from __future__ import annotations
 
+import dataclasses
+import gzip
+import json
 import shutil
 from pathlib import Path
 
@@ -118,33 +121,71 @@ def test_scan_pdfs_are_extracted_in_children_with_same_bytes(tmp_path, monkeypat
     _assert_same_report_except_measurements(rep2, rep1)
 
 
+def _tree(root: Path) -> dict[str, bytes]:
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+
 def test_scan_pdf_child_result_carries_rendered_or_evidence(tmp_path, monkeypatch):
-    """文字の層が無い PDF は `result` が None のまま描画結果を返す。描画しない・描画に失敗したら Evidence、抽出に失敗したら何も持たない。"""
-    from sherpa.ingest import evidence
+    """文字の層が無い PDF は `result` が None のまま、描画結果か Evidence を素材ごと親へ渡す。
+    描画・抽出の失敗は `evidence_error` で渡し、途中の素材を残さない。"""
+    from sherpa.ingest import evidence, pdf_handoff
     from sherpa.ingest.derived import evidence_build
 
     src = tmp_path / "scan.pdf"
     _scan_pdf(src, "SCAN")
-    assets = tmp_path / "scan.pdf.assets"
 
-    def compute(render):
-        return md_prefetch.compute(str(src), "pdf_text", ".pdf", "scan.pdf", render, str(assets))
+    def exchange(name, render):
+        """子の計算→作業フォルダへの保存→親の復元。返値は（子の結果, 復元した結果, 子が書いた素材, 移した先）。"""
+        work, dest = tmp_path / name / "work", tmp_path / name / "rag" / "scan.pdf.assets"
+        work.mkdir(parents=True)
+        dest.parent.mkdir()
+        got = md_prefetch.compute(str(src), "pdf_text", ".pdf", "scan.pdf", render, str(work / dest.name))
+        written = _tree(work / dest.name)
+        pdf_handoff.save(work, got)
+        loaded = pdf_handoff.load(work, dest)
+        for side in (got, loaded):
+            assert side.arm_name == "pdf_text" and side.result is None and side.guard_ok
+            assert side.source_stat == md_prefetch.source_stat(src)
+        assert loaded.pdf_quality == got.pdf_quality and loaded.pdf_encrypted == got.pdf_encrypted
+        assert loaded.partial == got.partial and loaded.assets_ready == got.assets_ready
+        return got, loaded, written, dest
 
-    got = compute(True)
-    assert got.result is None and got.guard_ok and got.evidence is None
-    assert got.rendered is not None and list(assets.iterdir())
-    got = compute(False)
-    assert got.rendered is None and got.evidence is not None
+    got, loaded, written, dest = exchange("rendered", True)
+    assert got.evidence_error is None and loaded.evidence_error is None
+    assert got.evidence is None and loaded.evidence is None
+    assert got.rendered is not None and loaded.rendered is not None and loaded.assets_ready
+    assert json.loads(gzip.decompress(loaded.rendered.evidence_gz))
+    assert loaded.rendered == dataclasses.replace(got.rendered, assets_dir=str(dest))
+    assert written and all(written.values()) and _tree(dest) == written
 
-    def boom(*_args, **_kwargs):
+    got, loaded, written, dest = exchange("evidence", False)
+    assert got.evidence_error is None and loaded.evidence_error is None
+    assert got.rendered is None and loaded.rendered is None and loaded.assets_ready
+    assert got.evidence is not None and type(loaded.evidence) is type(got.evidence)
+    assert pdf_handoff.encode(loaded.evidence) == pdf_handoff.encode(got.evidence)
+    assert written and all(written.values()) and _tree(dest) == written
+
+    def assert_failed(outcome):
+        got, loaded, written, dest = outcome
+        assert type(got.evidence_error) is ValueError
+        assert isinstance(loaded.evidence_error, pdf_handoff.PdfChildError)
+        assert type(loaded.evidence_error).__name__ == "ValueError"      # 失敗の知らせに載るクラス名を保つ
+        for side in (got, loaded):
+            assert side.rendered is None and side.evidence is None and not side.assets_ready
+        assert written == {} and not dest.exists()
+
+    def broken_render(_path, _rel, _evidence, assets_dir):
+        assets_dir.mkdir(parents=True, exist_ok=True)
+        (assets_dir / "partial.png").write_bytes(b"partial")
         raise ValueError("broken")
 
-    monkeypatch.setattr(evidence_build, "_render_evidence_for_prefetch", boom)
-    got = compute(True)
-    assert got.rendered is None and got.evidence is not None and not assets.exists()
-    monkeypatch.setattr(evidence, "extract", boom)
-    got = compute(True)
-    assert got.result is None and got.guard_ok and got.rendered is None and got.evidence is None
+    def broken_extract(*_args, **_kwargs):
+        raise ValueError("broken")
+
+    monkeypatch.setattr(evidence_build, "_render_evidence_for_prefetch", broken_render)
+    assert_failed(exchange("render_failed", True))
+    monkeypatch.setattr(evidence, "extract", broken_extract)
+    assert_failed(exchange("extract_failed", True))
 
 
 def _jobs_for(src: Path, tmp_path: Path):
@@ -244,6 +285,7 @@ def test_broken_pool_stops_children_before_removing_assets(tmp_path):
     """子が強制終了してプールが壊れたら、全ての子が止まってから未取得分の素材を消す（以降は親が直列で計算する）。"""
     import os
     import signal
+    import time
 
     jobs = []
     for name in ("a.docx", "b.docx", "c.docx"):
@@ -251,7 +293,12 @@ def test_broken_pool_stops_children_before_removing_assets(tmp_path):
         jobs.append(md_prefetch.Job(name, str(tmp_path / name), "ooxml", ".docx", render=True,
                                     assets_dir=str(tmp_path / "rag" / (name + ".assets"))))
     with md_prefetch.Prefetcher(jobs, 2) as pf:
+        # submit は担当スレッドで非同期に走る。2 子が揃う前に採ると、停止を確かめる対象が欠ける。
+        deadline = time.monotonic() + 30
+        while len(pf._pool._processes) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
         procs = list(pf._pool._processes.values())
+        assert len(procs) == 2
         os.kill(procs[0].pid, signal.SIGKILL)
         assert pf.take("a.docx", tmp_path / "a.docx") is None
         assert pf._pool is None and not any(p.is_alive() for p in procs)
@@ -271,6 +318,9 @@ def test_failed_job_returns_none_and_next_job_still_runs():
         got = pf.take("good.pdf", good)
         assert got is not None and got.result.md and got.evidence is not None
         assert pf.take("good.pdf", good) is None      # 取り出し済み
+        assert pf.used == 1
+    with pytest.raises(ValueError, match="no_such_arm"):
+        md_prefetch.compute(str(good), "no_such_arm", ".pdf", "bad.pdf")
 
 
 def test_source_changed_after_child_read_is_not_used(tmp_path):

@@ -172,6 +172,8 @@ def _compute(path_str: str, arm_name: str, ext: str, rel: str, render: bool = Fa
     if arm_name == "pdf_text":
         from . import pdf_child
         return pdf_child.compute(Path(path_str), rel, render, assets_dir)
+    if arm_name != "ooxml":
+        raise ValueError(f"先読みの対象外のアームです: {arm_name}")
     from . import evidence as ingest_evidence, excel_display; from .derived import convert, base, evidence_build, plan
     from .arms import ooxml_arm
 

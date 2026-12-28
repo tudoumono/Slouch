@@ -7,24 +7,35 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+
 import pytest
 
 _REPO = Path(__file__).resolve().parents[2]
 
 _FAKE_WORKER = r'''
-import os, sys, time
+import os, subprocess, sys, time
 from sherpa.ingest import md_prefetch
-jobs = [md_prefetch.Job(rel=f"a{i}.pdf", path=sys.argv[1], arm_name="pdf_text", ext=".pdf") for i in range(2)]
+path, arm, ext = sys.argv[1:]
+jobs = [md_prefetch.Job(rel=f"a{i}{ext}", path=path, arm_name=arm, ext=ext) for i in range(2)]
 pf = md_prefetch.Prefetcher(jobs, workers=2)
-pf.take("a0.pdf", sys.argv[1])
-pids = sorted(pf._pool._processes)
-print(" ".join(map(str, pids)), flush=True)
+for job in jobs:
+    pf.take(job.rel, path)
+holder = 0
+if arm == "pdf_text":
+    pids = [c._proc.pid for c in pf._pdf._idle]
+    # 待機中の PDF の子は親側 pipe の EOF でも終わる。別プロセスに開いたまま持たせ、親の見張りだけで終わるかを見る
+    fds = [c._conn.fileno() for c in pf._pdf._idle]
+    holder = subprocess.Popen(["sleep", "300"], pass_fds=fds, stdout=subprocess.DEVNULL).pid
+else:
+    pids = list(pf._pool._processes)
+print(holder, *pids, flush=True)
 time.sleep(300)
 '''
 
 
 def _alive(pid: int) -> bool:
-    out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True,
+                         check=False).stdout.strip()   # 消えた pid では ps が失敗する
     return bool(out) and not out.startswith("Z")
 
 
@@ -38,15 +49,16 @@ def _wait_gone(pids, limit: float) -> bool:
 
 
 @pytest.mark.slow
-def test_prefetch_children_exit_when_parent_is_sigkilled(tmp_path):
+@pytest.mark.parametrize("arm,ext", [("ooxml", ".docx"), ("pdf_text", ".pdf")])
+def test_prefetch_children_exit_when_parent_is_sigkilled(tmp_path, arm, ext):
     env = {**os.environ, "SHERPA_INGEST_CHILD_DIR": str(tmp_path / "children"), "PYTHONPATH": str(_REPO)}
-    src = tmp_path / "x.pdf"
-    src.write_bytes(b"%PDF-1.4\n")
-    parent = subprocess.Popen([sys.executable, "-c", _FAKE_WORKER, str(src)], cwd=_REPO, env=env,
+    src = tmp_path / f"x{ext}"
+    src.write_bytes(b"%PDF-1.4\n")   # 中身の変換の成否は問わない（子が起動して残ればよい）
+    parent = subprocess.Popen([sys.executable, "-c", _FAKE_WORKER, str(src), arm, ext], cwd=_REPO, env=env,
                               stdout=subprocess.PIPE, text=True)
-    kids: list[int] = []
+    holder, kids = 0, []
     try:
-        kids = [int(x) for x in parent.stdout.readline().split()]
+        holder, *kids = [int(x) for x in parent.stdout.readline().split()] or [0]
         assert kids and all(_alive(p) for p in kids)
         os.kill(parent.pid, signal.SIGKILL)
         parent.wait()
@@ -55,6 +67,8 @@ def test_prefetch_children_exit_when_parent_is_sigkilled(tmp_path):
         for p in kids:
             if _alive(p):
                 os.kill(p, signal.SIGKILL)
+        if holder and _alive(holder):
+            os.kill(holder, signal.SIGKILL)
         if parent.poll() is None:
             parent.kill()
 
