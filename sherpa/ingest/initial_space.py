@@ -8,10 +8,12 @@ from pathlib import Path
 
 from .. import disk_estimate, disk_sources, file_hash, json_io, scope_infer, table_rows, worlds
 from ..safe_open import open_file_nofollow_walk
-from . import archive_extract, background, saved_work
+from . import archive_extract, background, prescan, saved_work
 
 _log = logging.getLogger("sherpa.ingest.convert")
 _MEDIA_BUDGET_SEC = 30
+_FIND_LABEL = "前回の読み取り結果を確認しています"
+MEASURE_LABEL = "前回の結果から使える分を数えています"
 
 
 def check_capacity(needs, fss, *, dim_known=True, es_write=False):
@@ -65,9 +67,13 @@ def _read_checked(source_root, name, identity, deadline, read):
         return None
 
 
-def _measure_one(source_root, name, identity, deadline):
-    result = _read_checked(source_root, name, identity, deadline,
-                           lambda stream: disk_estimate.measure_ooxml(stream, "xlsx", deadline=deadline))
+def _measure_one(source_root, name, identity, deadline, media=None):
+    """Excel の見積もり。`media` を渡すと、同じ読み取りで数えられた画像の数を `media[name]` に入れる。"""
+    result, images = _read_checked(
+        source_root, name, identity, deadline,
+        lambda stream: disk_estimate.inspect_ooxml(stream, "xlsx", deadline=deadline)) or (None, None)
+    if media is not None and images is not None:
+        media[name] = images
     if result is None:
         return None
     coef = disk_estimate.COEFS["xlsx"]
@@ -82,14 +88,12 @@ def _measure_one(source_root, name, identity, deadline):
 def _measure_xlsx(manifest, source_root):
     """小さいファイルでも行が多くなる表を、確認済みの明細と同じ場合だけ計測する。"""
     valid_root = source_root and Path(source_root).is_absolute()
-    measured = {}
+    measured = disk_estimate.MeasuredSources()
     deadline = time.monotonic() + disk_estimate._MEASURE_BUDGET_SEC
-    missed = 0
-    for name, identity in manifest.items():
-        if os.path.splitext(name)[1].lower() != ".xlsx":
-            continue
-        missed += 1
-        result = _measure_one(source_root, name, identity, deadline) if valid_root else None
+    books = [(name, identity) for name, identity in manifest.items() if os.path.splitext(name)[1].lower() == ".xlsx"]
+    missed = len(books)
+    for name, identity in prescan.counted("Excel の行数を確認しています", books) if valid_root else ():
+        result = _measure_one(source_root, name, identity, deadline, measured.media)
         if result is not None:
             missed -= 1
             measured[name] = result
@@ -104,21 +108,23 @@ def _log_ocr_unknown(files):
 
 
 def _with_media(measured, manifest, source_root):
-    """Office の埋め込み画像の数を添える。数えられない資料は 0 枚とせず、`media` に入れない。"""
+    """Office の埋め込み画像の数を添える。Excel の計測で数えた分は読み直さない。数えられない資料は 0 枚とせず、`media` に入れない。"""
     if not disk_estimate.ocr_routes.ocr_enabled():
         return measured
     valid_root = source_root and Path(source_root).is_absolute()
     source_ext, text_ext = disk_estimate._family_sets()
     deadline = time.monotonic() + _MEDIA_BUDGET_SEC
+    known = getattr(measured, "media", {})
     media = {}
     unknown = 0
-    for name, identity in manifest.items():
+    for name, identity in prescan.counted("資料の中の画像の数を確認しています", manifest.items()):
         family = disk_estimate.family_of(name, source_ext, text_ext)
         if family in ("legacy", "archive"):
             unknown += 1
         elif family in disk_estimate._MEASURED_FAMILIES:
-            found = (_read_checked(source_root, name, identity, deadline, disk_estimate.count_ooxml_media)
-                     if valid_root else None)
+            found = known.get(name)
+            if found is None and valid_root:
+                found = _read_checked(source_root, name, identity, deadline, disk_estimate.count_ooxml_media)
             if found is None:
                 unknown += 1
             else:
@@ -175,7 +181,7 @@ def _reused_archives(world, manifest, source_root):
         if not isinstance(records, dict):
             return frozenset(), {}
         root = worlds.archives_dir(world)
-        reused = frozenset(name for name in names
+        reused = frozenset(name for name in prescan.counted("展開済みの圧縮ファイルを確認しています", names)
                            if _is_reused(root, name, records.get(name), source_root, manifest[name]))
         members = {}
         for rel, st in _expanded_files(root) if reused else ():
@@ -198,7 +204,7 @@ class Inventory:
 
     def pending(self, work):
         """使い回せる変換結果の無い資料の明細。"""
-        saved = {name for name, path, _ in self.sources if work.find(name, path)}
+        saved = {name for name, path, _ in prescan.counted(_FIND_LABEL, self.sources) if work.find(name, path)}
         return {name: identity for name, identity in self.manifest.items() if name not in saved}
 
 
@@ -220,12 +226,102 @@ def take_inventory(world, manifest, source_root):
     return Inventory({**own, **emptied, **members}, measured, sources, reused)
 
 
+@dataclass(frozen=True)
+class _Checked:
+    """展開前の判定の結果。資料ごとの値は持たない。`exts` は、変換結果の照合で原本の属性を見る拡張子。"""
+    digest: str
+    needs: dict
+    exts: frozenset
+
+
+def _conditions(rows, linked, source_root, extracted_root):
+    """資料のほかに、必要量を左右する条件。"""
+    return (rows, linked, disk_estimate.ocr_routes.ocr_enabled(), [sorted(exts) for exts in disk_estimate._family_sets()],
+            os.fspath(source_root), os.fspath(Path(extracted_root).absolute()))
+
+
+def _expanded_digest(world, manifest, found, dim, rows, linked, source_root):
+    """展開後の再判定と比べる値。展開し直す書庫か、読み直せば見積もりが増えうる中身があれば None。"""
+    if not found.reused:
+        return None
+    source_ext, text_ext = disk_estimate._family_sets()
+    ocr, media = disk_estimate.ocr_routes.ocr_enabled(), getattr(found.measured, "media", {})
+    for name in found.manifest:
+        family = disk_estimate.family_of(name, source_ext, text_ext)
+        if family == "archive" and name not in found.reused:
+            return None
+        if name not in manifest and (family == "xlsx" and name not in found.measured
+                                     or ocr and family in disk_estimate._MEASURED_FAMILIES and name not in media):
+            return None
+
+    def listed():
+        yield from manifest.items()
+        yield from ((name, identity) for name, identity in found.manifest.items() if name not in manifest)
+
+    return saved_work.state_digest(
+        world, dim, _conditions(rows, linked, source_root, worlds.archives_dir(world)), listed())
+
+
+def _unchanged(world, checked, manifest, extracted_root, dim, rows, linked, index_manifest):
+    """原本・展開先・保存済みの結果が、展開前の判定のときと同じか。同じなら `index_manifest` を展開後の構成にし、違えば空に戻す。
+
+    守ること: 原本は共有フォルダにあるため、数え直すときにも属性を見る資料だけを、手元の照合が一致した後に見る。
+    """
+    if checked is None:
+        return False
+    try:
+        source_root = worlds.world_dir(world)
+    except worlds.WorldRegistryError:
+        return False
+    if source_root is None:
+        return False
+    index = {} if index_manifest is None else index_manifest
+
+    def current():
+        for name, values in prescan.counted(_FIND_LABEL, manifest.items()):
+            if not disk_estimate.archive_kind(name):
+                index[name] = values
+            yield name, values
+        for rel, st in prescan.counted("展開した資料を確認しています", _expanded_files(extracted_root)):
+            if not disk_estimate.archive_kind(rel):
+                if rel in index:
+                    raise FileExistsError("expanded path collision")   # 数え直しに任せ、そこで取り込みを止める
+                index[rel] = (None, None, st.st_size)
+            yield rel, (st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
+    if (saved_work.state_digest(world, dim, _conditions(rows, linked, source_root, extracted_root), current())
+            == checked.digest and _same_sources(manifest, source_root, checked.exts)):
+        return True
+    index.clear()
+    return False
+
+
+def _same_sources(manifest, source_root, exts):
+    """数え直すときに属性を見る原本が、明細と同じか。違うものが見つかれば、残りは見ない。"""
+    source_ext, text_ext = disk_estimate._family_sets()
+    names = (name for name in manifest if Path(name).suffix.lower() in exts
+             or disk_estimate.family_of(name, source_ext, text_ext) == "document")
+    try:
+        for name in prescan.counted(_FIND_LABEL, names):
+            st = os.lstat(Path(source_root, name))
+            if list(manifest[name]) != [st.st_mtime_ns, st.st_ctime_ns, st.st_size]:
+                return False
+    except OSError:
+        return False
+    return True
+
+
 def check_registration(world, manifest, source_root=None):
-    """書庫の展開前に、これから増える量を判定する。前の回が残した展開済みの書庫・変換結果・埋め込みは、空きに反映済みなので除く。"""
+    """書庫の展開前に、これから増える量を判定する。前の回が残した展開済みの書庫・変換結果・埋め込みは、空きに反映済みなので除く。
+
+    すべての書庫が展開済みで、保存済みの結果と照合できたときだけ、展開後の再判定が照合を省けるよう、戻り値の `checked` に必要量を添える。
+    """
     dim, known = _registration_dim(world)
     found = take_inventory(world, manifest, source_root)
     measured = found.measured
     rows, linked = table_rows.for_world(world), disk_estimate.initial_cache_linked()
+    # 守ること: 照合の前に取る（照合の途中で変わったものを、同じと見なさない）。
+    digest = _expanded_digest(world, manifest, found, dim, rows, linked, source_root)
 
     def needs_of(items):
         return disk_estimate.manifest_needs(items, dim, initial=True, measured=measured, linked=linked, max_rows=rows)
@@ -234,8 +330,10 @@ def check_registration(world, manifest, source_root=None):
     if found.sources:
         with saved_work.opened(world, [rows], [dim]) as work:
             if work is not None:
-                needs = work.reduced(needs, needs_of(found.pending(work)), found.sources, source_root, dim, rows,
-                                     linked=linked, measured=measured)
+                needs = work.reduced(needs, needs_of(found.pending(work)), prescan.counted(MEASURE_LABEL, found.sources),
+                                     source_root, dim, rows, linked=linked, measured=measured)
+                if digest is not None and not work.read_failed:
+                    measured.checked = _Checked(digest, needs, work.source_exts())
     _check_needs(world, needs, dim, known, es_write=bool(manifest))
     return measured
 
@@ -301,7 +399,7 @@ def _expanded_counts(manifest, extracted_root, measured=None, *, index_manifest=
         if pending is not None:
             pending.add(root, name, identity, family, estimate, media)
 
-    for name, values in manifest.items():
+    for name, values in prescan.counted(_FIND_LABEL, manifest.items()):
         family = disk_estimate.family_of(name, source_ext, text_ext)
         if family == "archive":
             archives.append(name)
@@ -324,7 +422,7 @@ def _expanded_counts(manifest, extracted_root, measured=None, *, index_manifest=
     deadline = time.monotonic() + disk_estimate._MEASURE_BUDGET_SEC
     missed = 0
     ocr = disk_estimate.ocr_routes.ocr_enabled()
-    for rel, st in _expanded_files(extracted_root):
+    for rel, st in prescan.counted("展開した資料を確認しています", _expanded_files(extracted_root)):
         size = st.st_size
         family = disk_estimate.family_of(rel, source_ext, text_ext)
         if family == "archive":
@@ -335,12 +433,13 @@ def _expanded_counts(manifest, extracted_root, measured=None, *, index_manifest=
             if rel in index_manifest:
                 raise FileExistsError("expanded path collision")
             index_manifest[rel] = (None, None, size)
-        estimate = media = None
+        estimate, images = None, {}
         identity = (st.st_mtime_ns, st.st_ctime_ns, size)
         if family == "xlsx":
-            estimate = _measure_one(extracted_root, rel, identity, deadline)
+            estimate = _measure_one(extracted_root, rel, identity, deadline, images if ocr else None)
             missed += estimate is None
-        if ocr and family in disk_estimate._MEASURED_FAMILIES:
+        media = images.get(rel)
+        if ocr and media is None and family in disk_estimate._MEASURED_FAMILIES:
             media = _read_checked(extracted_root, rel, identity, deadline, disk_estimate.count_ooxml_media)
         add(extracted_root, rel, identity, family, estimate, media)
         files += 1
@@ -358,12 +457,19 @@ def check_expanded_registration(world, manifest, extracted_root, measured=None, 
 
     原本は再走査せず、`manifest` の明細と `extracted_root` の実測だけを使う。
     展開済みファイルと、前の回が残した変換結果・埋め込みの容量は現在の空きから既に引かれているため、必要量には足さない。
+    展開前の判定から何も変わっていなければ、変換結果を照合し直さず、同じ必要量を今の空きと比べる。
+    `index_manifest` は空の辞書を渡す。
     再判定したら True、書庫が無く不要なら False を返す。不足時は LowDiskStop を送出する。
     """
     if not any(disk_estimate.archive_kind(name) for name in manifest):
         return False
     dim, known = _registration_dim(world)
     rows, linked = table_rows.for_world(world), disk_estimate.initial_cache_linked()
+    checked = getattr(measured, "checked", None)
+    if _unchanged(world, checked, manifest, extracted_root, dim, rows, linked, index_manifest):
+        _log.info("展開前の確認から変わっていないため、同じ必要量で空きを確認します: world=%s", world)
+        _check_needs(world, checked.needs, dim, known, es_write=True)
+        return True
 
     def needs_of(counts):
         return disk_estimate.compute_needs(counts, None, mode="register", dim=dim, linked=linked, max_rows=rows)
@@ -373,7 +479,7 @@ def check_expanded_registration(world, manifest, extracted_root, measured=None, 
         counts = _expanded_counts(manifest, extracted_root, measured, index_manifest=index_manifest, pending=pending)
         needs = needs_of(counts)
         if pending is not None:
-            needs = work.reduced(needs, needs_of(pending.counts), pending.sources, pending.source_root, dim, rows,
-                                 linked=linked, measured=pending.measured)
+            needs = work.reduced(needs, needs_of(pending.counts), prescan.counted(MEASURE_LABEL, pending.sources),
+                                 pending.source_root, dim, rows, linked=linked, measured=pending.measured)
     _check_needs(world, needs, dim, known, es_write=True)
     return True

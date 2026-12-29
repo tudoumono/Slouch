@@ -103,7 +103,7 @@ def test_top_level_names_have_exactly_one_home():
     assert {name for name, m in homes.items() if m == "resume_plan"} == {
         "_registered_admin", "_unavailable", "world_resume_plan", "world_resume_start"}
     assert homes.get("ResumePlanReq") == "models"
-    assert len(homes) == 83
+    assert len(homes) == 90
     loaded = {m: _part(m) for m in _MODULES}
     for name, owner in homes.items():
         others = [m for m, module in loaded.items() if m != owner and name in vars(module)]
@@ -214,7 +214,7 @@ def test_type_hints_of_the_parts_resolve_at_runtime():
                 except Exception as e:
                     pytest.fail(f"{m}.{label}: {e!r}")
                 checked += 1
-    assert checked == 61   # 関数 53・クラス 8
+    assert checked == 64   # 関数 56・クラス 8
     models = _request_models()
     assert len(models) == 8
     assert all(cls.__pydantic_complete__ for cls in models)

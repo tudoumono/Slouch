@@ -124,8 +124,10 @@ async function loadStat(world_id) {                   // 各行の状況を非�
     const detailOpen = el.dataset.reopen === '1' || !!el.querySelector('details.adv[open]');   // 読み直しで詳細（失敗の一覧）を閉じない
     delete el.dataset.reopen;
     const asOf = s.counts_as_of || s.last_synced_at;
-    const offline = s.source_reachable === false
-      ? `<p class="danger">参照元フォルダに接続できません。${asOf ? esc(asOf) + ' の記録を表示しています。' : '現在の件数は確認できません。'}</p>` : '';
+    const offline = s.source_reachable !== false ? ''
+      : s.ingest_active === true
+        ? `<p class="muted">${INGEST_SOURCE_UNCONFIRMED}。${asOf ? '集計済みの件数は ' + esc(asOf) + ' の記録です。' : ''}</p>`
+        : `<p class="danger">参照元フォルダに接続できません。${asOf ? esc(asOf) + ' の記録を表示しています。' : '現在の件数は確認できません。'}</p>`;
     el.innerHTML = offline + summaryNote(s, world_id);
     if (detailOpen) { const d = el.querySelector('details.adv'); if (d) d.open = true; }
     const normal = el.closest('[data-wid]')?.querySelector('[data-refresh]');

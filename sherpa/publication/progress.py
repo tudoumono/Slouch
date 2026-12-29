@@ -4,6 +4,8 @@ from contextvars import ContextVar
 from threading import Lock
 from time import monotonic
 
+from sherpa.ingest import prescan
+
 _current = ContextVar("publication_progress", default=None)
 _active = {}
 _lock = Lock()
@@ -26,6 +28,7 @@ def track(world, task):
 
 
 def report(phase, count=None, total=None):
+    prescan.report(phase, count or 0)   # 取り込みの前の原本の照合は、取り込みの回の進み具合にも出す
     task = _current.get()
     if task:
         key, start = task
@@ -35,7 +38,7 @@ def report(phase, count=None, total=None):
 
 
 def counter(phase):
-    if _current.get():
+    if _current.get() or prescan.active():
         report(phase)
         return lambda count: report(phase, count)
 

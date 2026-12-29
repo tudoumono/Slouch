@@ -286,8 +286,9 @@ def list_ingest_runs(world=None, limit=50, *, connect_timeout: float | None = No
 
 
 def get_latest_run_summary(world, *, connect_timeout: float | None = None,
-                           statement_timeout_ms: int | None = None) -> dict | None:
+                           statement_timeout_ms: int | None = None, with_snapshot: bool = True) -> dict | None:
     """最新 run（成否問わず）1件の軽量列（`id`/`status`/`extraction_snapshot`/`progress`/`created_at`）だけを引く（`source_doc_ids` を読まない）。
+    `with_snapshot=False` は `extraction_snapshot`（文書ごとの注意で大きくなりうる）を返さない。選ぶ run は同じ。
     `progress` は通常 `status='extracting'` の間だけ値を持つが、強制終了で格下げした run は最後の値を保持する。
     `connect_timeout`/`statement_timeout_ms` は `list_ingest_runs` と同じ方式。
     """
@@ -305,8 +306,9 @@ def get_latest_run_summary(world, *, connect_timeout: float | None = None,
             remaining_ms = max(1, int(statement_timeout_ms - elapsed_ms))
             # SET LOCAL にして、返却後の接続へ statement_timeout を残さない。
             c.execute(f"SET LOCAL statement_timeout = '{remaining_ms}ms'")
+        cols = "id, status, extraction_snapshot, progress, created_at" if with_snapshot else "id, status, progress, created_at"
         return c.execute(
-            "SELECT id, status, extraction_snapshot, progress, created_at FROM ingest_runs "
+            f"SELECT {cols} FROM ingest_runs "
             f"WHERE kb_id=%s AND version=%s AND {_VISIBLE_RUN} ORDER BY id DESC LIMIT 1",
             (_KB_ID, world)).fetchone()
 

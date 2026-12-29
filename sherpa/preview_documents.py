@@ -83,46 +83,51 @@ def _read_ledger_view(world: str) -> _LedgerView | None:
     return _LedgerView(rows, _with_ancestors({row["folder"] for row, _ in rows}))
 
 
-def _view_key(world: str) -> tuple:
-    """台帳ビューの鍵＝(台帳の変更印, 最新の取り込みの記録の id と状態)。"""
-    latest = store.get_latest_run_summary(world) or {}
-    return store.ledger_stamp(world), (latest.get("id"), latest.get("status"))
+def _view_key(world: str, *, with_snapshot: bool = False) -> tuple[tuple, dict]:
+    """(台帳ビューの鍵, その鍵に使った最新の取り込みの記録)。鍵＝(台帳の変更印, 記録の id と状態)。記録が無ければ空 dict。
+    守ること: 記録は変更印より後に読む（呼び出し元が、鍵の一致した台帳に対する取り込みの結果として使う）。
+    """
+    stamp = store.ledger_stamp(world)
+    latest = store.get_latest_run_summary(world, with_snapshot=with_snapshot) or {}
+    return (stamp, (latest.get("id"), latest.get("status"))), latest
 
 
-def _ledger_view(world: str) -> _LedgerView | None:
+def _ledger_view(world: str) -> tuple[_LedgerView | None, dict | None]:
     """台帳があれば資料フォルダごとに 1 回だけ作って使い回し、台帳か最新の取り込みの記録が変わったら作り直す。台帳が空なら None。
     ① 鍵（`_view_key`）を引く（引けない→キャッシュせず作る） ② 同じ鍵のキャッシュがあれば返す ③ 無ければ資料フォルダごとのロックで 1 本だけ、鍵を引き直してから作る。
-    守ること: 鍵は台帳の全件読みより先に引く（古い鍵に新しい中身が付くのは許すが、逆は許さない）。
+    戻り値の 2 つ目は②で返すときだけ、鍵と同時に読んだ最新の取り込みの記録（`extraction_snapshot` 込み）。ほかは None で、呼び出し元が読み直す。
+    守ること: 鍵は台帳の全件読みより先に引く（古い鍵に新しい中身が付くのは許すが、逆は許さない）。記録はキャッシュに入れない。
     """
     try:
-        stamp = _view_key(world)
+        stamp, latest = _view_key(world, with_snapshot=world in _LEDGER_VIEW_CACHE)
     except Exception:
         _LEDGER_VIEW_CACHE.pop(world, None)
-        return _read_ledger_view(world)
+        return _read_ledger_view(world), None
     if not stamp[0][0]:
         _LEDGER_VIEW_CACHE.pop(world, None)
-        return None
+        return None, None
     hit = _LEDGER_VIEW_CACHE.get(world)
     if hit is not None and hit[0] == stamp:
-        return hit[1]
+        # 鍵を引く間に他の要求がキャッシュを作ったときは、記録に `extraction_snapshot` が無い
+        return hit[1], latest if not latest or "extraction_snapshot" in latest else None
     with _world_lock(_LEDGER_VIEW_LOCKS, world):
         try:
-            stamp = _view_key(world)
+            stamp, _ = _view_key(world)
         except Exception:
             _LEDGER_VIEW_CACHE.pop(world, None)
-            return _read_ledger_view(world)
+            return _read_ledger_view(world), None
         if not stamp[0][0]:
             _LEDGER_VIEW_CACHE.pop(world, None)
-            return None
+            return None, None
         hit = _LEDGER_VIEW_CACHE.get(world)
         if hit is not None and hit[0] == stamp:
-            return hit[1]
+            return hit[1], None
         view = _read_ledger_view(world)
         if view is None:
             _LEDGER_VIEW_CACHE.pop(world, None)
-            return None
+            return None, None
         _cache_ledger_view(world, stamp, view)
-        return view
+        return view, None
 
 
 def _row_with_state(row: dict, status: str | None, blocked) -> dict:
@@ -148,9 +153,9 @@ def _preview_documents(world: str, root) -> tuple[list, frozenset, str | None]:
     台帳があれば台帳だけから出す（資料フォルダは歩かない）。台帳が空（一度も取り込んでいない）ときだけ、期限つきで資料フォルダを歩いて分類する。
     期限を超えたときは一覧を空にして理由（平文）を返す。
     """
-    view = _ledger_view(world)
+    view, latest = _ledger_view(world)
     if view is not None:
-        blocked = corpus_docs.last_run_blocked_docs(world)
+        blocked = corpus_docs.last_run_blocked_docs(world, run=latest)
         return [_row_with_state(row, status, blocked) for row, status in view.rows], view.folders, None
     if not root:
         return [], frozenset(), None

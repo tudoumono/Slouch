@@ -139,20 +139,19 @@ const INGEST_STAGE_STEPS = [
   ['es_index', '検索できるように登録中'],
   ['finalize', '仕上げ'],
 ];
-// 段の中の小さな段（`step_*`）の表示: 名前・件数・経過・最後に進んだ時刻。最後に進んでから INGEST_STEP_SLOW_MS 以上たったら、止まったと決めつけずに注意を出す。
-const INGEST_STEP_SLOW_MS = 10 * 60 * 1000;
-function spanText(ms) {
-  const sec = Math.max(0, Math.floor(ms / 1000));
-  if (sec < 60) return `${sec}秒`;
-  if (sec < 3600) return `${Math.floor(sec / 60)}分`;
-  return `${Math.floor(sec / 3600)}時間${Math.floor(sec % 3600 / 60)}分`;
-}
+// 段の中の小さな段（`step_*`）の表示: 名前・件数・経過・最後に進んだ時刻。開始待ちと総数が無いフォルダ確認の文は `ingestWait` が作る。
 function stageMeter(p) {
+  const wait = ingestWait(p);
   const sub = p.step_label && p.step_total > 0 && p.step_done != null;
   const [done, total] = sub ? [p.step_done, p.step_total] : [p.done, p.total];
   const age = Date.now() - Date.parse(p.updated_at);
   const started = p.step_label ? Date.parse(p.step_started_at) : NaN;
   const measured = total > 0 && done != null && done >= 0 && done <= total;
+  const elapsed = Number.isFinite(started) ? (sub ? '経過 ' : '今の作業の経過 ') + spanText(Date.now() - started) : '';
+  if (wait) {
+    const detail = [p.step_label, wait.count, wait.time, wait.hint].filter(Boolean).join(' ・ ');
+    return Sherpa.progressHTML({ label: wait.label, detail, elapsed });
+  }
   const detail = [];
   if (p.step_label && !sub) {
     detail.push(p.step_label + (p.step_done != null ? `（${p.step_done} 件処理済み）` : ''));
@@ -163,8 +162,7 @@ function stageMeter(p) {
   return Sherpa.progressHTML({
     label: sub ? p.step_label : p.stage_label || 'この工程の進み具合',
     detail: detail.join(' ・ '),
-    elapsed: Number.isFinite(started) ? (sub ? '経過 ' : '今の作業の経過 ') + spanText(Date.now() - started) : '',
-    done, total,
+    elapsed, done, total,
   });
 }
 function progressNote(s) {

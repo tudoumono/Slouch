@@ -239,6 +239,28 @@
    "total": null
   },
   {
+   "done": 1,
+   "run_id": 1,
+   "stage": "scanning",
+   "stage_label": "フォルダを確認中",
+   "total": null
+  },
+  {
+   "done": 6,
+   "run_id": 1,
+   "stage": "scanning",
+   "stage_label": "フォルダを確認中",
+   "total": null
+  },
+  {
+   "done": 0,
+   "run_id": 1,
+   "stage": "scanning",
+   "stage_label": "フォルダを確認中",
+   "step_label": "Excel の行数を確認しています",
+   "total": null
+  },
+  {
    "done": 6,
    "run_id": 1,
    "stage": "scanning",

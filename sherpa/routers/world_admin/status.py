@@ -13,7 +13,7 @@ from sherpa.ingest import ocr_engine, ocr_followup, ocr_switch, recovery_context
 from sherpa.api_models import folders
 from sherpa.store import ocr_remaining
 
-from . import base, run_summary
+from . import base, run_summary, source_reach
 
 # 画面へ返す項目だけを選ぶ（記録側に項目が増えても、そのまま外へ出さない）。
 _RECOVERY_KEYS = ("state", "reason", "first_reason", "last_reason", "limit", "consecutive", "total_checks",
@@ -41,14 +41,12 @@ def world_status(wid: str, request: Request):
     if not row:
         raise HTTPException(404, "資料フォルダが見つかりません")
     try:
-        st = Path(row["root_path"]).stat(follow_symlinks=False)
-        source_reachable = stat.S_ISDIR(st.st_mode)
-    except OSError:
-        source_reachable = False
-    try:
         summary = run_summary._ingest_summary(wid, row, run_summary._run_state_cached(wid))
     except Exception as e:
         raise HTTPException(503, base._INGEST_UNAVAILABLE_MESSAGE) from e
+    # 取り込み中は画面が繰り返し読むので、参照元が応答しなくても DB の進捗を返す
+    reach = source_reach.is_directory_shared if summary.get("ingest_active") else source_reach.is_directory
+    source_reachable = reach(row["root_path"])
     if not source_reachable:
         for action, state in summary["actions"].items():
             if action != "delete" and state["allowed"]:

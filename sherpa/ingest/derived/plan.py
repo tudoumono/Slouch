@@ -71,13 +71,13 @@ def _precheck_target(rp: Path, ext: str, conv, measured: dict | None = None,
     """候補 1 件の変換前の判定。`("unsupported"|"guard"|"ok", 理由コード, 実測値)` を返す。
 
     `ext not in conv`＝未対応、サイズ/セル数/非圧縮サイズの入口ガードに掛かれば `guard`。ループ本体と先読みの計画が同じ判定を使う。
-    `measured` は `_prefetch_heavy` と共有する測定結果の置き場（同じ原本の zip を 2 度開かない）。
+    `measured` は `_prefetch_heavy` と共有する測定結果の置き場（同じ原本の zip を 2 度開かない。`size` があれば原本の大きさも測り直さない）。
     `password_protected` は変換結果キャッシュの一次の鍵（パス・大きさ・更新時刻）が当たったときに、キャッシュに残した判定を渡す
     （渡せば原本を開いて確かめない。None なら原本を読んで確かめる）。
     """
     if ext not in conv:
         return "unsupported", None, None
-    if ext in base.OFFICE_EXT and guards._office_size_exceeded(rp, ext):
+    if ext in base.OFFICE_EXT and guards._office_size_exceeded(rp, ext, size=(measured or {}).get("size")):
         return "guard", "size_exceeded", None
     if ext in base.OFFICE_EXT and (password_protected if password_protected is not None
                               else encryption.is_password_protected(rp, ext)):
@@ -105,12 +105,15 @@ _PREFETCH_MAX_XLSX_CELLS = 50_000
 
 def _prefetch_heavy(rp: Path, ext: str, measured: dict | None = None) -> bool:
     """原本・非圧縮の合計・xlsx のセル数のどれかが先読みの目安を超えるか。測れないものは超えない扱い（本体ループが同じ原本を扱う）。
-    `measured` は `_precheck_target` と共有する測定結果の置き場。"""
-    try:
-        if rp.stat().st_size > _PREFETCH_MAX_FILE_BYTES:
-            return True
-    except OSError:
-        return False
+    `measured` は `_precheck_target` と共有する測定結果の置き場（`size` があれば原本の大きさを測り直さない）。"""
+    size = (measured or {}).get("size")
+    if size is None:
+        try:
+            size = rp.stat().st_size
+        except OSError:
+            return False
+    if size > _PREFETCH_MAX_FILE_BYTES:
+        return True
     if ext in base.CONVERTIBLE_EXT:
         uncompressed = _measured(measured, "uncompressed", guards._office_uncompressed_total_bytes, rp)
         if uncompressed is not None and uncompressed > _PREFETCH_MAX_UNCOMPRESSED_BYTES:
@@ -124,7 +127,16 @@ def _prefetch_heavy(rp: Path, ext: str, measured: dict | None = None) -> bool:
     return False
 
 
-_PLAN_CHUNK = 2048   # 計画のスレッドへ一度に渡す件数（結果を溜めすぎない）
+def _defer_heavy_pdfs(targets) -> list[tuple[Path, str]]:
+    """重い PDF（`_prefetch_heavy`）を列の後ろへ回す。それぞれの中の並びは変えない。PDF の重さは stat だけで決まり、中身は読まない。"""
+    normal, heavy = [], []
+    for rp, rel in targets:
+        ext = rp.suffix.lower()
+        (heavy if ext == ".pdf" and _prefetch_heavy(rp, ext) else normal).append((rp, rel))
+    return normal + heavy
+
+
+_PLAN_CHUNK = 2048  # 計画のスレッドへ一度に渡す件数（結果を溜めすぎない）
 
 
 def _plan_candidate(rp: Path, rel: str, ext: str, *, conv, cache_hit) -> tuple[bool, tuple | None, int | None]:
@@ -135,10 +147,13 @@ def _plan_candidate(rp: Path, rel: str, ext: str, *, conv, cache_hit) -> tuple[b
     """
     from .. import md_prefetch
     try:
+        if guards._office_size_exceeded(rp, ext):   # キャッシュの照合は外れると原本を全部読むため、先に大きさで外す
+            return False, None, None
         if cache_hit(rp, rel) is not None:
             return False, None, None
         src = md_prefetch.source_stat(rp)
-        measured: dict = {}
+        # 大きさはキャッシュ照合の後に測ったものだけを使い回す（照合の間の書き換えを見逃さない）
+        measured: dict = {"size": src[0]} if src is not None else {}
         verdict = _precheck_target(rp, ext, conv, measured)
         memo = (src, verdict) if src is not None else None
         if verdict[0] != "ok" or _prefetch_heavy(rp, ext, measured):

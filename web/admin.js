@@ -186,25 +186,38 @@ function runningCount(w){
   if(!w.ingest_active)return '—';
   const p=w.running_progress;
   if(!p)return '最初の報告待ち';
+  const wait=ingestWait(p);
+  if(wait)return wait.count;
   const stage=countText(p.done,p.total);
   if(!p.step_label)return stage||'件数の報告なし';
   return countText(p.step_done,p.step_total)||(stage?'工程全体 '+stage:'件数の報告なし');
 }
 function reportedAt(w){
   if(!w.ingest_active)return '—';
+  const wait=ingestWait(w.running_progress);
+  if(wait)return wait.time;
   const at=w.running_progress?.updated_at;
   return Number.isNaN(Date.parse(at))?'報告なし':Sherpa.fmtDateTime(at);
 }
 const progressTable=(name,rows,empty)=>table([name,'状態','処理段階','今の作業の件数','進捗の最終報告',
   '利用可（前回集計）','確認済み（前回集計）','読み取り失敗（記録済み）','OCR 残り','取り込みの最終更新'],rows.map(progress),empty);
+const sourceIssue=w=>w.source_reachable!==false?'':w.ingest_active?INGEST_SOURCE_UNCONFIRMED:'参照元に接続できません（最終記録を表示）';
+function stateText(w){
+  if(w.pending)return '確認中';
+  if(w.unavailable)return '取得失敗';
+  const issue=sourceIssue(w);
+  if(w.ingest_active)return [w.running_progress?.stage==='accepted'?'開始待ち':'処理中',issue].filter(Boolean).join(' ・ ');
+  return issue||(w.last_run_interrupted?'中断':w.last_run_status||'記録なし');
+}
 function progress(w){
   const o=w.ocr_remaining;
   const left=o?.counted?o.scan_pages+o.embedded_images:null;
   const p=w.running_progress;
+  const wait=w.ingest_active?ingestWait(p):null;
   // 集計が無いとき API は件数を 0 で補うため、実測の 0 件と区別する。
   const counted=n=>w.counts_as_of?n:null;
-  return [w.label||w.world_id,w.pending?'確認中':w.unavailable?'取得失敗':w.source_reachable===false?'参照元に接続できません（最終記録を表示）':w.ingest_active?'処理中':w.last_run_interrupted?'中断':w.last_run_status||'記録なし',
-    [p?.stage_label,p?.step_label].filter(Boolean).join(' ・ ')||'—',runningCount(w),reportedAt(w),counted(w.indexed),counted(w.scanned),
+  return [w.label||w.world_id,stateText(w),
+    [wait?.label||p?.stage_label,p?.step_label,wait?.hint].filter(Boolean).join(' ・ ')||'—',runningCount(w),reportedAt(w),counted(w.indexed),counted(w.scanned),
     w.failed_files?.total??counted(w.office_failed),o?.enabled===false?'停止中':left,Sherpa.fmtDateTime(w.last_synced_at)||null];
 }
 async function dashboard(root){
@@ -226,7 +239,7 @@ function drawDashboard(root,results){
   const issues=services.filter(c=>!c.ok&&c.impact!=='none').map(c=>c.label+'の接続を確認してください。');
   for (const w of r?.workers||[]) if(w.status==='ng'||w.status==='incomplete')issues.push(w.label+' — '+w.reason);
   for(const w of worlds||[]){
-    if(w.source_reachable===false)issues.push((w.label||w.world_id)+' — 参照元に接続できません（最終記録を表示）');
+    if(sourceIssue(w))issues.push((w.label||w.world_id)+' — '+sourceIssue(w));
     if(w.unavailable||w.last_run_interrupted||w.last_failure_message||w.es_error)
       issues.push((w.label||w.world_id)+' — '+(w.last_failure_message||w.es_error||(w.unavailable?'状態の取得失敗':'取り込みが中断しました')));
   }

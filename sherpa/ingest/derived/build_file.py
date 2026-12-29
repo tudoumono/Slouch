@@ -203,6 +203,7 @@ def _restore_from_cache(run: build_run._BuildRun, fs: build_run._FileState) -> b
             fs.done_label = "完了（キャッシュ復元）"
             return True
         hit = None
+        fs.conv_cache_content_hash = build_cache._content_hash(run, rp, rel)   # 変換し直した結果を内容一致でも使えるように保存する
     if fs.conv_cache_key is not None:
         if hit is not None:
             rep_delta, content_dir = hit

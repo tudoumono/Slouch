@@ -13,7 +13,7 @@ import psycopg
 
 from . import check_steps as steps
 from . import app_version, log_setup, ocr_activation_notice, worlds
-from .ingest import ocr_engine, ocr_switch, worker_status
+from .ingest import ocr_engine, ocr_switch, ocr_watchdog, worker_status
 from .store import chat_runs, ocr_jobs, workers
 
 WORKERS = {"answer": "回答", "ingest": "取り込み", "ocr": "OCR"}
@@ -28,6 +28,11 @@ def ocr_state(enabled: bool, summary: dict) -> tuple[str, str]:
         return "skipped", "設定で停止中"
     if summary.get("unavailable_reason") == "schema_not_ready":
         return "incomplete", "心拍の記録を取得できません"
+    rows = summary.get("workers") or []
+    manual = sum(row.get("unavailable_reason") == ocr_watchdog.MANUAL_REASON for row in rows)
+    if manual and not summary.get("available"):
+        return "ng", (f"OCR ワーカー {len(rows)} 台中 {manual} 台が自動復旧を停止しています。"
+                      "ログを確認し、OCR ワーカーを手動で再起動してください")
     if summary.get("unavailable_reason") == "samples_only":
         notice = ocr_activation_notice.samples_only_notice()
         return notice.status, notice.message
@@ -35,7 +40,9 @@ def ocr_state(enabled: bool, summary: dict) -> tuple[str, str]:
         return "ng", "15分以内の応答なし" if not summary.get("workers") else "使用可能なモデルがありません"
     states = []
     for row in summary["workers"]:
-        if not row["available"] or not row["model_hashes_valid"]:
+        if row.get("unavailable_reason") == ocr_watchdog.MANUAL_REASON:
+            states.append("自動復旧を停止（手動で再起動してください）")
+        elif not row["available"] or not row["model_hashes_valid"]:
             states.append("利用不可")
         elif (row.get("metadata") or {}).get("memory_wait"):
             states.append("空きメモリ待ち")

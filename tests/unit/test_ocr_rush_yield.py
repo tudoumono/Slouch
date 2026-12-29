@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import uuid
+from types import SimpleNamespace
 
 os.environ.setdefault("SHERPA_USE_FIXTURES", "1")
 
@@ -85,6 +86,27 @@ def test_refresh_without_rush_never_yields(world, generation_root):
     result = _refresh(generation_root, lambda: checks.append(1) or False)
     assert (result.status, result.manifests_processed) == ("refresh_completed", len(DOCS))
     assert len(checks) == len(DOCS)
+
+
+def test_refresh_keeps_recording_liveness_while_each_document_is_short(world, generation_root, monkeypatch):
+    """1 文書ごとの進みの書き込みが lease を延ばし続けても、生存の記録は間隔ごとに出る。"""
+    now, beats = [0.0], []
+    paced = ocr_worker.ocr_liveness.paced
+    monkeypatch.setattr(ocr_worker, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(ocr_worker.ocr_liveness, "paced", lambda *a, **kw: paced(*a, **kw, clock=lambda: now[0]))
+
+    def after_document() -> bool:
+        now[0] += 10.0
+        return False
+
+    ocr_refresh_runs.enqueue_refresh_run(world, GENERATION, PROFILE)
+    result = ocr_worker.run_refresh_once(
+        "worker", engine_profile_hash=PROFILE, canonical_is_current=lambda _w, _g: True,
+        resolve_generation_root=lambda _w, _g: generation_root, lease_renew_interval_seconds=15.0,
+        heartbeat=lambda status: beats.append((status, now[0])), yield_to_rush=after_document,
+    )
+    assert result.status == "refresh_completed"
+    assert beats == [("processing", 0.0), ("processing", 20.0), ("processing", 40.0)]
 
 
 def test_rush_raised_during_refresh_is_read_before_the_refresh_ends(world, generation_root):

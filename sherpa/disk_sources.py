@@ -7,6 +7,7 @@ import re
 import time
 import zipfile
 from array import array
+from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -104,6 +105,49 @@ def xlsx_vectors(counts: dict, chunks: float, max_rows: int | None) -> float:
     if not known:
         return chunks * xlsx_vector_ratio(max_rows)
     return known["by_rows"][max_rows - 1] + (chunks - known["chunks"]) * xlsx_vector_ratio(max_rows)
+
+
+# ---- 数えた結果の集計 ----
+
+_MEASURED_FAMILIES = ("docx", "xlsx", "pptx")
+
+
+class MeasuredSources(dict):
+    """中身を数えた結果 `{相対パス: (派生物のバイト数, チャンク数)}`。`media` は埋め込み画像の数（数えられた資料だけ）。"""
+
+    def __init__(self, measured=(), media: dict | None = None):
+        super().__init__(measured)
+        self.media = dict(media or {})
+
+
+def _new_counts() -> dict:
+    # measured: 中身を数えられたファイルの [件数, 原本の大きさ, 派生物のバイト数, チャンク数]（族ごと）。
+    return {"families": {f: [0, 0] for f in FAMILIES}, "legacy_max": 0,
+            "measured": {f: [0, 0, 0.0, 0.0] for f in _MEASURED_FAMILIES}}
+
+
+def _add(counts: dict, family: str, size: int, measured: tuple[float, float] | None = None,
+         *, registration_rel: str | None = None, media: int | None = None) -> None:
+    if family in _MEASURED_FAMILIES and media is not None:
+        counts["ocr_media"] = counts.get("ocr_media", 0) + media
+    elif family in _MEASURED_FAMILIES or family in ("legacy", "archive"):
+        counts["ocr_unknown"] = counts.get("ocr_unknown", 0) + 1
+    if registration_rel and family in {"docx", "xlsx", "pptx", "pdf", "legacy", "image"}:
+        # 原本ごとの枠と md・rag・ir の下で、親階層をそれぞれ作り直す。
+        key = "image_dirs" if family == "image" else "conversion_dirs"
+        counts[key] = counts.get(key, 0) + 4 + 3 * registration_rel.count("/")
+    c = counts["families"][family]
+    c[0] += 1
+    c[1] += size
+    if family == "legacy" and size > counts["legacy_max"]:
+        counts["legacy_max"] = size
+    if measured is not None:
+        m = counts["measured"][family]
+        m[0] += 1
+        m[1] += size
+        m[2] += measured[0]
+        m[3] += measured[1]
+        add_xlsx_vectors(counts, measured)
 
 
 # ---- OOXML の中身を数える ----
@@ -275,10 +319,15 @@ def _unique_media(zf: zipfile.ZipFile) -> tuple[int, int]:
     return len(seen), sum(seen.values())
 
 
-def count_ooxml_media(path) -> int | None:
+def _zip_of(source):
+    """`source`（パス・ストリーム）の ZIP を開く。開いてある `ZipFile` はそのまま使い、閉じない。"""
+    return nullcontext(source) if isinstance(source, zipfile.ZipFile) else zipfile.ZipFile(source)
+
+
+def count_ooxml_media(source) -> int | None:
     """docx／xlsx／pptx に埋め込まれた画像の数（ZIP の目次だけを読む）。開けない・壊れているときは None（0 枚とは区別する）。"""
     try:
-        with zipfile.ZipFile(path) as zf:
+        with _zip_of(source) as zf:
             return _unique_media(zf)[0]
     except Exception:
         _log.debug("disk_estimate: 埋め込み画像を数えられませんでした", exc_info=True)
@@ -590,7 +639,7 @@ _SCANNERS = {"xlsx": (_scan_xlsx, _estimate_xlsx), "docx": (_scan_docx, _estimat
              "pptx": (_scan_pptx, _estimate_pptx)}
 
 
-def measure_ooxml(path, family: str, *, deadline: float) -> tuple[float, float] | None:
+def measure_ooxml(source, family: str, *, deadline: float) -> tuple[float, float] | None:
     """docx／xlsx／pptx の ZIP の中の XML を軽く数えて、`(派生物のバイト数, チャンク数)` を見積もる。
 
     数えるのは要素の数と文字数だけで、本文は外へ出さない。読む量・時間には上限があり（標本から外挿）、
@@ -599,7 +648,7 @@ def measure_ooxml(path, family: str, *, deadline: float) -> tuple[float, float] 
     """
     scan, estimate = _SCANNERS[family]
     try:
-        with zipfile.ZipFile(path) as zf:
+        with _zip_of(source) as zf:
             return estimate(scan(zf, deadline))
     except _MeasureTimeout:
         return None

@@ -67,6 +67,19 @@ LEASEABLE = (
 )
 RUSHING = "rush_until IS NOT NULL AND rush_until > now() AND status IN ('queued','leased')"
 
+# 1 資料の選ばれた入力（ページ・画像）の数がこの値以上なら、優先度を下げる段の数。多い順に見る。
+_HEAVY_INPUTS = ((500, 2), (50, 1))
+# 守ること: 段の幅は、振り分けの優先度と加点の合計の最大（280）より大きくする。
+_BAND_WIDTH = 1000
+
+
+def _heavy_penalty(selected_inputs: int) -> int:
+    """入力の多い資料を、少ない資料の後に読むために優先度から引く値。"""
+    for minimum, bands in _HEAVY_INPUTS:
+        if selected_inputs >= minimum:
+            return bands * _BAND_WIDTH
+    return 0
+
 
 def _job_values(
     *,
@@ -114,13 +127,18 @@ def _bumped(update_sql: str, tail: str = "SELECT * FROM changed") -> str:
 
 
 def _insert_job(connection, values, priority: int, max_attempts: int) -> dict[str, Any]:
-    """仕事の行を積む（あれば優先度を上げ、入力の記述を今の振り分けの値にする）。返す行の `_inserted` は新しく入ったか。"""
+    """仕事の行を積む（あれば入力の記述を今の振り分けの値にする）。返す行の `_inserted` は新しく入ったか。
+
+    ある行の優先度は、資料の重さの段が同じなら上げるだけ、段が変わったら今の値にする。
+    """
     return connection.execute(
         "INSERT INTO ocr_jobs (world, source_rel_path, source_content_hash, "
         "route_manifest_hash, route_input_id, route_input, engine_profile_hash, priority, max_attempts) "
         "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) "
         "ON CONFLICT (world, source_rel_path, source_content_hash, route_input_id, engine_profile_hash) DO UPDATE SET "
-        "priority=GREATEST(ocr_jobs.priority, EXCLUDED.priority), route_input=EXCLUDED.route_input, updated_at=now() "
+        f"priority=CASE WHEN floor(ocr_jobs.priority/{_BAND_WIDTH}.0)=floor(EXCLUDED.priority/{_BAND_WIDTH}.0) "
+        "THEN GREATEST(ocr_jobs.priority, EXCLUDED.priority) ELSE EXCLUDED.priority END, "
+        "route_input=EXCLUDED.route_input, updated_at=now() "
         "RETURNING *, (xmax = 0) AS _inserted",
         (*values[:5], Json(values[5]), values[6], priority, max_attempts),
     ).fetchone()
@@ -171,17 +189,20 @@ def _upsert_document(
 
 
 def manifest_job_values(world: str, manifest: Any, engine_profile_hash: str, priority_bonus: int = 0) -> list[tuple]:
-    """振り分けの一覧の選ばれた入力ごとに、仕事の行の値と優先度（``decision.priority + priority_bonus``）の組を返す。"""
+    """振り分けの一覧の選ばれた入力ごとに、仕事の行の値と優先度の組を返す。
+
+    優先度は ``decision.priority + priority_bonus`` から、選ばれた入力が多い資料の分（`_heavy_penalty`）を引いた値。
+    """
+    selected = [decision for decision in manifest.decisions if decision.status == "selected"]
+    adjustment = priority_bonus - _heavy_penalty(len(selected))
     prepared = []
-    for decision in manifest.decisions:
-        if decision.status != "selected":
-            continue
+    for decision in selected:
         prepared.append((_job_values(
             world=_world_id(world), source_rel_path=_relative_path(manifest.source_rel_path),
             source_content_hash=_tagged_hash(manifest.source_content_hash),
             route_manifest_hash=manifest.route_manifest_hash,
             route_input=asdict(decision), engine_profile_hash=_tagged_hash(engine_profile_hash),
-        ), decision.priority + priority_bonus))
+        ), decision.priority + adjustment))
     return prepared
 
 

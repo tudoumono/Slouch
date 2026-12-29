@@ -308,7 +308,7 @@ def test_conversion_warning_appears_once_across_convert_log_and_run_log(tmp_path
         src = tmp_path / "src"
         src.mkdir()
         (src / "big.xlsx").write_bytes(b"PK\x03\x04" + b"0" * 64)
-        monkeypatch.setattr(guards, "_office_size_exceeded", lambda rp, ext: True)
+        monkeypatch.setattr(guards, "_office_size_exceeded", lambda rp, ext, size=None: True)
         _build(src, tmp_path / "out" / "md")
         for h in logging.getLogger("sherpa.ingest.convert").handlers + logging.getLogger("sherpa").handlers:
             h.flush()

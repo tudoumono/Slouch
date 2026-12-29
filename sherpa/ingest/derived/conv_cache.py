@@ -529,7 +529,7 @@ def _conv_cache_dropper(wd: Path, dr: Path):
 
 
 def _conv_cache_prune(cache_root: Path, seen_rels: set) -> None:
-    """今回の原本一覧（`seen_rels`）に無い rel のキャッシュを削除する。per-file ループを完走したときだけ呼ぶ（途中死した場合は剪定しない）。"""
+    """今回の原本一覧（`seen_rels`）に無い rel のキャッシュを削除する。走査を全部読めて per-file ループを完走したときだけ呼ぶ（途中死した場合は剪定しない）。"""
     if not cache_root.is_dir():
         return
     for meta_path in cache_root.rglob("*.key.json"):

@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .. import disk_estimate, embed_config, worlds
 from ..publication import binding, state
-from . import background, initial_space, saved_work, source_scan
+from . import background, initial_space, prescan, saved_work, source_scan
 
 _log = logging.getLogger("sherpa.ingest.convert")
 
@@ -23,6 +23,23 @@ _REQUIRED = frozenset({"derived", "embed", "es"})
 
 class _Unknown(Exception):
     """見積もれない理由（画面にそのまま出す）。"""
+
+
+@dataclass(frozen=True)
+class Source:
+    """原本の走査から、再開の確認に要る分だけを写したもの。ファイルの列挙は持たないので、取り込みの走査の代わりには使えない。"""
+    sig: str | None
+    manifest: dict | None
+    complete: bool
+    root: Path | None   # 実際に歩いた場所の実体。歩けていなければ None
+
+    @classmethod
+    def of(cls, found) -> Source:
+        """`source_scan.world_state` の結果から作る。走査の結果が添えられていなければ、読み切れていないものとして扱う。"""
+        walk = getattr(found.scan, "walk", None)
+        if walk is None:
+            return cls(found[0], found[1], False, None)
+        return cls(found[0], found[1], walk.complete, walk.root_resolved if walk.walked else None)
 
 
 @dataclass
@@ -42,17 +59,24 @@ class _Survey:
 
 
 def options(world: str, *, rows: int, dim: int, requested_rows: int | None = None,
-            requested_dim: int | None = None) -> list[dict]:
+            requested_dim: int | None = None, source: Source | None = None,
+            selected: tuple[int, int] | None = None) -> list[dict]:
     """今の設定・標準の 4 通り・指定した条件の順（重複は除く）に、再開したときの追加容量を返す。
     バイト数は、今の状態から増える量を、余裕が最も少ない保存先 1 つについて示す。`margin_bytes` は途中で止めないための空きを引いた残り。
+    `source`＝同じ要求の中で得た走査の結果。無ければここで歩く。要求をまたいで渡さない。
+    `selected`＝`(行数, 次元)`。その条件だけを照合して返す。上の並びに無い条件なら、何も調べずに空で返す。
     """
     choices = _choices(rows, dim, requested_rows, requested_dim)
+    if selected is not None:
+        choices = [choice for choice in choices if choice == selected]
+        if not choices:
+            return []
     try:
         record = binding.current(world) or (state.read(world) or {}).get("live")
         if not record:
             raise _Unknown("登録時の設定を確認できません")
         with binding.select(world, record):
-            return _estimate(world, record, choices, dim)
+            return _estimate(world, record, choices, dim, source)
     except _Unknown as exc:
         reason = str(exc)
     except background.StopRequested:   # 空き不足の拒否に替えると、起動時に自動で再開されない
@@ -81,30 +105,45 @@ def _result(rows, dim, warnings, **known) -> dict:
             "final_bytes": None, "free_bytes": None, "margin_bytes": None, "allowed": False, **known, "warnings": warnings}
 
 
-def _scan(world) -> tuple[Path, dict]:
-    found = source_scan.world_state(world)
+def _scan(world, source: Source | None = None) -> tuple[Path, dict]:
+    """原本の場所と明細。`source` があれば歩き直さず、歩いた場所が今の登録先と同じで読めることだけを確かめる。"""
+    if source is None:
+        source = Source.of(source_scan.world_state(world, progress=prescan.counter("原本の一覧を確認しています")))
     root = worlds.world_dir(world)
-    if found[0] is None or root is None:
+    if source.sig is None or root is None:
         raise _Unknown("原本のフォルダを確認できません")
-    walk = getattr(found.scan, "walk", None)
-    if (walk is not None and not walk.complete) or any(None in identity for identity in found[1].values()):
+    if not _same_root(source.root, Path(root)):
+        raise _Unknown("原本のフォルダが確認中に変わったか、読めなくなりました")
+    if not source.complete or any(None in identity for identity in source.manifest.values()):
         raise _Unknown("読めない原本かフォルダがあり、必要な容量を確認できません")
-    return Path(root).absolute(), found[1]
+    return Path(root).absolute(), source.manifest
 
 
-def _estimate(world, record, choices, current_dim) -> list[dict]:
+def _same_root(walked: Path | None, root: Path) -> bool:
+    """実際に歩いた場所 `walked` が、今の登録先と同じ実体で、今も一覧を読めるか。"""
+    if walked is None:
+        return False
+    try:
+        with os.scandir(root) as entries:
+            next(entries, None)
+        return not root.is_symlink() and root.resolve() == walked
+    except OSError:
+        return False
+
+
+def _estimate(world, record, choices, current_dim, source=None) -> list[dict]:
     embedding = bool(record["settings"].get("provider")) and not os.environ.get("SHERPA_DISABLE_EMBED")
     usable = [choice for choice in choices if _usable(*choice, embedding)]
     results = {choice: _result(*choice, ["行数か次元が指定できる範囲にありません"]) for choice in choices}
     if not usable:
         return list(results.values())
-    root, manifest = _scan(world)
+    root, manifest = _scan(world, source)
     found = initial_space.take_inventory(world, manifest, root)
     rows = list(dict.fromkeys(n for n, _ in usable))
     dims = list(dict.fromkeys(d for _, d in usable)) if embedding else []
     with saved_work.opened(world, rows, dims, always=True) as work:
         pending = found.pending(work)
-        work.measure(found.sources, root)
+        work.measure(prescan.counted(initial_space.MEASURE_LABEL, found.sources), root)
         survey = _Survey(world, record, found.manifest, pending, found.measured, disk_estimate.initial_cache_linked(),
                          disk_estimate.place_filesystems(world), work, embedding, [], found.reused)
         survey.notes = _common_notes(survey)

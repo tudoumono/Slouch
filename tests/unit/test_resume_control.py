@@ -5,13 +5,14 @@ import json
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
 from pydantic import ValidationError
 
-from sherpa import auth, embed_config, embeddings, store, webhooks, world_admin_service
+from sherpa import auth, embed_config, embeddings, scope_infer, store, webhooks, world_admin_service
 from sherpa.ingest import background, jobs, recovery_context, replace_guard, resume, resume_control, resume_estimate, source_scan
 from sherpa.publication import binding, models, state, updates
 from sherpa.routers import ingest_messages
@@ -79,15 +80,20 @@ class _Env:
         self.blocked, self.unknown = set(), set()
         self.answer_dim = None       # None なら求めた次元で応答する
         self.sent, self.synced = [], []
+        self.selections = []         # 見積もりのたびに、絞った条件（全部なら None）
         self.sync_error = None
         self.user = {"status": "active", "role": "admin", "must_change_password": False}
         self.target_allowed = True
 
-    def options(self, world, *, rows, dim, requested_rows=None, requested_dim=None):
+    def options(self, world, *, rows, dim, requested_rows=None, requested_dim=None, source=None, selected=None):
         assert binding.current(world)["slot"] == "A"
+        assert source.sig == self.sig and source.complete
+        self.selections.append(selected)
         pairs = [(rows, dim), *((r, d) for r in (20, 50) for d in (256, 128))]
         if requested_rows is not None:
             pairs.append((requested_rows, requested_dim))
+        if selected is not None:
+            pairs = [pair for pair in pairs if pair == selected]
         return [{"rows": r, "dim": d, "inputs": 9, "reused": None, "recompute": None,
                  "peak_bytes": None if (r, d) in self.unknown else 100, "final_bytes": 50, "free_bytes": 500,
                  "margin_bytes": 400, "allowed": (r, d) not in self.blocked, "warnings": []}
@@ -152,6 +158,7 @@ def env(monkeypatch):
     monkeypatch.setattr(auth, "auth_disabled", lambda: False)
     monkeypatch.setattr(store, "update_ingest_run_snapshot",
                         lambda run_id, fields: env.run(run_id)["extraction_snapshot"].update(fields))
+    monkeypatch.setattr(store, "update_ingest_run_progress", lambda *_a: None)
     monkeypatch.setattr(store, "list_ingest_runs", lambda world, limit=50: env.history(world, limit))
     monkeypatch.setattr(ingest_history, "list_recent_run_requests", env.history)
     monkeypatch.setattr(replace_guard, "finish_run", env.finish)
@@ -166,7 +173,8 @@ def env(monkeypatch):
 
 def _scan(env):
     result = source_scan._WorldState((env.sig, {}))
-    result.scan = SimpleNamespace(walk=SimpleNamespace(complete=env.complete))
+    walk = scope_infer.WalkSnapshot(Path("/src"), [], env.complete, True, root_resolved=Path("/src"))
+    result.scan = source_scan._Scan(walk, [])
     return result
 
 
@@ -295,6 +303,21 @@ def test_accept_requires_a_shown_and_sufficient_condition(env):
     assert _refused(resume_control.accept, WORLD, 50, 256, "30x256" + asked["token"]) == "stale"
     env.blocked = {(50, 256)}
     assert _refused(resume_control.accept, WORLD, *asked.values()) == "no_space"
+
+
+def test_only_the_chosen_condition_is_estimated_after_showing_all(env):
+    asked = _change()
+    resume_control.accept(WORLD, *asked.values())
+    env.start(asked)
+    assert env.selections == [None, (50, 256), (50, 256)] and len(env.synced) == 1
+
+
+def test_shortage_of_another_condition_does_not_refuse_the_chosen_one(env):
+    asked = _change()
+    env.blocked, env.unknown = {(20, 1024), (50, 128)}, {(20, 256)}
+    assert resume_control.accept(WORLD, *asked.values()) == asked
+    assert _refused(resume_control.accept, WORLD, 50, 128, asked["token"]) == "no_space"
+    assert _refused(resume_control.accept, WORLD, 20, 256, asked["token"]) == "no_space"
 
 
 def test_accept_joins_the_same_waiting_request(env):

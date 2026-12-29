@@ -82,14 +82,14 @@ class _RunState:
         except Exception:
             _log.debug("段の計測の記録に失敗しました（取り込み自体は継続）: stage=%s", stage, exc_info=True)
 
-    def progress(self, stage, done=None, total=None):
+    def progress(self, stage, done=None, total=None, *, label=None):
         # 守ること: ES の段が知らせるのは読み終えた文書の数で、埋め込みの保存も索引への登録も終えた数ではない。済みとして残さない
         self.reached = (stage, None, None) if stage == "es_index" else (stage, done, total)
         if stage != self.stage_writer._current:
             self.close_stage_timing()
             self.stage_writer.start(stage)
             resource_meter.set_stage(stage)
-        self.run_progress.set_stage(stage, done, total)
+        self.run_progress.set_stage(stage, done, total, label=label)
 
     def office_progress(self, done, total):
         self.reached = ("office_md", done, total)

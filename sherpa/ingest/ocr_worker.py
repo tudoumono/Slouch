@@ -20,7 +20,8 @@ from pathlib import Path
 from threading import Event
 from typing import Any, Callable
 
-from . import ai_observation, evidence_ir, ocr_engine, ocr_input, ocr_memgate, ocr_priority, ocr_publish, ocr_router, ocr_switch, ocr_tidy, text_kind
+from . import ai_observation, evidence_ir, ocr_engine, ocr_input, ocr_liveness, ocr_memgate, ocr_priority, ocr_publish, ocr_router
+from . import ocr_switch, ocr_tidy, ocr_watchdog, text_kind
 from .ocr_errors import (  # noqa: F401
     OCRBindingError, OCRInferenceProcessError, OCRInputEscapedError, OCRInputNotFoundError, OCRInputSymlinkError,
     OCRInputTooLargeError, OCRLeaseLostError, OCRResourceExhaustedError, OCRStoppingError, OCRUnavailableError,
@@ -444,6 +445,7 @@ def run_refresh_once(
         next_update = now + lease_renew_interval_seconds
 
     processed = jobs_enqueued = 0
+    pulse = ocr_liveness.paced(heartbeat or (lambda _status: None), lease_renew_interval_seconds, status="processing")
 
     def done(status: str, error_code: str | None = None) -> RefreshWorkerResult:
         return RefreshWorkerResult(status=status, run_id=run_id, manifests_processed=processed,
@@ -469,6 +471,7 @@ def run_refresh_once(
                 processed += 1
                 jobs_enqueued += enqueued
                 next_update = time.monotonic() + lease_renew_interval_seconds
+                pulse()
             if yield_to_rush is not None and yield_to_rush():
                 ocr_refresh_runs.pause_refresh_run(run_id, lease_token, error_code="yield_to_rush",
                                                    error_detail="rush OCR work is waiting")
@@ -535,15 +538,6 @@ def _parse_worker_args(argv: list[str] | None):
     return args
 
 
-def _live_worker_ids(engine_profile_hash: str, within_seconds: float) -> list[str] | None:
-    """順位を決める生きているワーカーの一覧。DB を読めないときは None。"""
-    try:
-        return ocr_jobs.live_worker_ids(engine_profile_hash, within_seconds=within_seconds)
-    except Exception:
-        _log.warning("ocr_worker: 生きているワーカーを読めないため、前の順位のまま空きを見ます", exc_info=True)
-        return None
-
-
 def _heartbeat_recorder(worker_id: str, availability: ocr_engine.OCRAvailability, idle_unload: IdleUnload,
                         gate: ocr_memgate.MemGate, interval_seconds: float) -> Callable[[str], None]:
     """worker の生存の記録を書き、空きを見るときは順位を読み直す関数を返す。"""
@@ -557,19 +551,21 @@ def _heartbeat_recorder(worker_id: str, availability: ocr_engine.OCRAvailability
             status=status,
             metadata=_heartbeat_metadata(availability, idle_unloaded=status == "idle" and idle_unload.unloaded, gate=gate),
         )
+        ocr_liveness.report_beat()
         if gate.min_free_mb > 0:
-            gate.set_rank(worker_id, _live_worker_ids(availability.engine_profile_hash, 3 * interval_seconds))
+            gate.set_rank(worker_id, ocr_liveness.live_worker_ids(availability.engine_profile_hash, 3 * interval_seconds))
     return heartbeat
 
 
 def _publish_unpublished(publisher: Callable[[dict[str, Any]], None], engine_profile_hash: str,
-                         rush_waiting: Callable[[], bool] | None) -> None:
-    """公開が要る文書を公開する。`rush_waiting` があれば 1 件ごとに急ぎを見て、あれば残りを次の手すきへ回す。"""
+                         rush_waiting: Callable[[], bool] | None, pulse: Callable[[], None] = lambda: None) -> None:
+    """公開が要る文書を、1 件ごとに生存を記録しながら公開する。`rush_waiting` があれば 1 件ごとに急ぎを見て、あれば残りを次の手すきへ回す。"""
     for candidate in ocr_documents.list_unpublished_documents(engine_profile_hash=engine_profile_hash):
         try:
             publisher(candidate)
         except Exception:
             _log.warning("ocr_worker: 文書の観測の公開に失敗しました（次の手すきで再試行）", exc_info=True)
+        pulse()
         if rush_waiting is not None and rush_waiting():
             return
 
@@ -586,6 +582,7 @@ def _worker_loop(args: Any, engine: Any, callbacks: tuple, heartbeat: Callable[[
     from ..publication import binding, updates
     from ..ocr_diagnostics import serve_pending, serve_samples_only
     retired = set()
+    pulse = ocr_liveness.paced(heartbeat, args.heartbeat_seconds)
     # 空きを見るときは、同時に起動したワーカーの生存の記録がそろうまで待ってから順位を読み直し、最初の仕事を取る
     if gate.min_free_mb > 0 and not stopping.wait(args.heartbeat_seconds):
         heartbeat("starting")
@@ -597,6 +594,7 @@ def _worker_loop(args: Any, engine: Any, callbacks: tuple, heartbeat: Callable[[
             continue
         with updates.ocr_live() as available:
             if not available:
+                pulse()
                 stopping.wait(args.poll_seconds)
                 continue
             publication = (binding.current() or {}).get("id")
@@ -652,7 +650,7 @@ def _worker_loop(args: Any, engine: Any, callbacks: tuple, heartbeat: Callable[[
                 if args.once:
                     return 0
                 # OCR 成功後に文書の公開だけ失敗した場合や worker 再起動後も自己修復する
-                _publish_unpublished(publisher, engine.engine_profile_hash, yield_to_rush)
+                _publish_unpublished(publisher, engine.engine_profile_hash, yield_to_rush, pulse)
                 if idle_unload.idle(engine):
                     print(canonical_json({"status": "idle_unloaded"}), flush=True)
                     if not stopping.is_set():
@@ -697,4 +695,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(ocr_watchdog.run(main, _parse_worker_args))

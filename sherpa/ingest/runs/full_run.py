@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 from ... import corpus_docs, es_publish, scope_infer, store, text_encoding, worlds; from ...es import base, checkpoints, embed_early, partial
-from .. import archive_extract, background, graph, graph_doc_mentions, ledger_step, ocr_text_sync, replace_guard, resolve_settings, resource_meter, scan_pdf_ocr_status, substage, world_neo4j; from ..derived import publish, ocr_routes
+from .. import archive_extract, background, graph, graph_doc_mentions, ledger_step, ocr_text_sync, prescan, replace_guard, resolve_settings, resource_meter, scan_pdf_ocr_status, substage, world_neo4j; from ..derived import publish, ocr_routes
 from ...store.replace_rows import ReplaceRow
 from .. import es_reflect
 from ..run_flags import reconcile_flags
@@ -92,7 +92,8 @@ def _run_locked_body_impl(world, *, replace_row: ReplaceRow, reflect, created_by
         if check_space:
             from .. import initial_space
             root = getattr(getattr(rs, "walk", None), "root", None)
-            measured = initial_space.check_registration(world, rs.manifest, root)
+            with _space_progress(rs):
+                measured = initial_space.check_registration(world, rs.manifest, root)
         _stage_archives(rs)
         if (getattr(rs, "archive_errors", None) == [None]
                 and worlds.archive_manifest_path(world).with_suffix(".pending").exists()):
@@ -100,8 +101,10 @@ def _run_locked_body_impl(world, *, replace_row: ReplaceRow, reflect, created_by
                                                      "reason": "archive_extract_failed"}])
         if check_space and worlds.archives_dir(world).is_dir():
             expanded = {}
-            if initial_space.check_expanded_registration(
-                    world, rs.manifest, worlds.archives_dir(world), measured, index_manifest=expanded):
+            with _space_progress(rs):
+                rechecked = initial_space.check_expanded_registration(
+                    world, rs.manifest, worlds.archives_dir(world), measured, index_manifest=expanded)
+            if rechecked:
                 rs.index_manifest = expanded or rs.manifest
         if check_space:
             del measured
@@ -128,6 +131,15 @@ def _run_locked_body_impl(world, *, replace_row: ReplaceRow, reflect, created_by
         if rs.early_embed is not None:
             rs.early_embed.close()
         unpublished.discard_unpublished(rs)
+
+
+@contextlib.contextmanager
+def _space_progress(rs):
+    """初回の容量の確認で資料を読む間、作業名と済んだ件数を走査の段に出し、終えたら走査した件数へ戻す。"""
+    with prescan.reporting(lambda label, done: rs.progress("scanning", done, None, label=label)) as reporter:
+        yield
+    if reporter.wrote:
+        rs.progress("scanning", done=len(rs.manifest), total=None)
 
 
 def _build_unpublished(rs) -> dict | None:

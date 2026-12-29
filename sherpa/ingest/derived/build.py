@@ -133,7 +133,8 @@ def _start_run(wd: Path, dr: Path, dr_rag: Path, dr_ir: Path, *, world: str | No
 
 
 def _list_targets(run: build_run._BuildRun, walk) -> None:
-    """処理する原本の一覧（`run.targets`）と、そのうち変換の候補の数を決め、進み具合の 0 件目を知らせる。"""
+    """処理する原本の一覧（`run.targets`）と、そのうち変換の候補の数を決め、進み具合の 0 件目を知らせる。
+    重い PDF は一覧の後ろへ回す（`run.only` は渡された順のまま）。"""
     from ... import scope_infer as si
     _also = base._archive_also_root(run.world)   # アーカイブ取り込み: この関数内の全 safe_files 呼び出しで共有
 
@@ -141,7 +142,11 @@ def _list_targets(run: build_run._BuildRun, walk) -> None:
         run.targets = list(run.only)
     else:
         skipped: dict = {}
-        listed = walk.files_for(run.wd) if walk is not None else None
+
+        def note_skipped(key: str) -> None:
+            skipped[key] = skipped.get(key, 0) + 1
+
+        listed = walk.files_for(run.wd, skip=note_skipped) if walk is not None else None
         if listed is None:
             run.targets = list(si.safe_files(run.wd, also=_also, skipped=skipped))
             complete = True
@@ -151,6 +156,8 @@ def _list_targets(run: build_run._BuildRun, walk) -> None:
             if _also is not None and Path(_also).is_dir():
                 run.targets.extend(si.safe_files(_also, skipped=skipped))
         run.walk_complete = complete and not (skipped.get("unreadable_dir") or skipped.get("unreadable_file"))
+        # 守ること: 並べ替えは先読みの計画より前に 1 回だけ行う（`Prefetcher.take` は計画と本体ループが同じ順であることが前提）
+        run.targets = plan._defer_heavy_pdfs(run.targets)
 
     run.candidate_total = sum(1 for rp, _rel in run.targets
                               if rp.suffix.lower() in run.candidate and not human_refresh._is_skipped_original(rp, rp.suffix.lower()))
@@ -199,7 +206,7 @@ def _plan_prefetch(run: build_run._BuildRun, stack: contextlib.ExitStack) -> Non
 
 
 def _close_prefetch_and_prune(run: build_run._BuildRun) -> None:
-    """先読みを片付け、全件を通したときだけ変換結果キャッシュを剪定する。"""
+    """先読みを片付け、走査を全部読めて全件を通したときだけ変換結果キャッシュを剪定する。"""
     if run.prefetch is not None or run.legacy_prefetch is not None:
         with substage.step("prefetch_close", "先読みの片付けをしています"):
             if run.prefetch is not None:
@@ -209,12 +216,12 @@ def _close_prefetch_and_prune(run: build_run._BuildRun) -> None:
     background.note_file(None)
     # per-file ループを完走したときだけ剪定する（`_conv_cache_prune` 参照）。
     # 途中死では呼ばれず、生きている rel のキャッシュは次回 sync で再利用できる。
-    if run.only is None:
+    # 守ること: 走査に読めないものがあった回は消さない（見えなかった原本を、無くなった原本として扱わない）
+    if run.only is None and run.walk_complete:
+        from ..arms.legacy_convert import cache
         with substage.step("cache_prune", "変換結果の置き場を片付けています"):
             conv_cache._conv_cache_prune(run.conv_cache_root, run.conv_cache_seen_rels)
-            if run.walk_complete:                       # 旧形式の変換キャッシュは、走査を全部読めたときだけ原本の無い分を消す
-                from ..arms.legacy_convert import cache
-                cache.prune_cache(run.legacy_cache, {rel for _rp, rel in run.targets})
+            cache.prune_cache(run.legacy_cache, {rel for _rp, rel in run.targets})
 
 
 def _write_sig_markers(run: build_run._BuildRun) -> None:

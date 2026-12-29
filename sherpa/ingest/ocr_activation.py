@@ -19,7 +19,7 @@ from pathlib import Path
 from .. import log_setup, store
 from ..publication import state
 from ..store import ocr_jobs
-from . import ocr_engine, ocr_switch
+from . import ocr_engine, ocr_switch, ocr_watchdog
 
 _log = logging.getLogger("sherpa")
 
@@ -31,8 +31,11 @@ ATTEMPTS_FILE = "ocr_activation_attempts"   # RUN_DIR の下。ロックと試�
 
 
 def _sample_workers() -> list[str]:
-    """生きている OCR ワーカーが見本専用だけなら、その worker_id。通常のワーカーが居れば空。"""
+    """生きている OCR ワーカーが見本専用だけなら、その worker_id。通常のワーカーか、手動の再起動を待つワーカーが居れば空。"""
     rows = ocr_jobs.worker_availability_summary(ocr_engine.profile_hash())["workers"]
+    # 守ること: 切り替えは全ワーカーを作り直すため、1 台でも手動待ちなら行わない
+    if any(row.get("unavailable_reason") == ocr_watchdog.MANUAL_REASON for row in rows):
+        return []
     if not all((row.get("metadata") or {}).get("samples_only") for row in rows):
         return []
     return [str(row["worker_id"]) for row in rows]

@@ -281,7 +281,7 @@ def _get_graph_bundle(world: str) -> dict:
 def _running_note(world: str, probe_timeout: float | None = None) -> str | None:
     """最新の run が queued／extracting なら「取り込み中」の理由（平文）、そうでなければ None。"""
     probe = {} if probe_timeout is None else {"connect_timeout": probe_timeout, "statement_timeout_ms": probe_timeout * 1000}
-    latest = store.get_latest_run_summary(world, **probe)
+    latest = store.get_latest_run_summary(world, with_snapshot=False, **probe)
     return _NOTE_RUNNING if (latest or {}).get("status") in ("queued", "extracting") else None
 
 

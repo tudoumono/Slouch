@@ -47,7 +47,11 @@ def ancestor_scopes(rel: str) -> list:
 
 def _lstat_kind(p: Path) -> str | None:
     """`os.lstat()` で種別（"symlink"/"dir"/"file"/None）を返す。`OSError` は呼び出し元へ伝播させる。"""
-    st = os.lstat(p)
+    return _kind_of(os.lstat(p))
+
+
+def _kind_of(st: os.stat_result) -> str | None:
+    """lstat の結果の種別（"symlink"/"dir"/"file"/None）。"""
     if stat_mod.S_ISLNK(st.st_mode):
         return "symlink"
     if stat_mod.S_ISDIR(st.st_mode):
@@ -115,8 +119,80 @@ def _note_unreadable(out: list | None, root, at, err) -> None:
         out.append(rel)
 
 
+def _resolved_inside(p: Path, rootr: Path, skip, strict: bool) -> Path | None:
+    """`p` の実体のパス。取れない・root の外へ出るなら `skip` に数えて None（strict なら取れないときは送出する）。"""
+    try:
+        rp = p.resolve()
+    except OSError as e:
+        if strict:
+            raise
+        skip("unreadable_file", at=p.parent, err=e)
+        return None
+    if rp.is_relative_to(rootr):  # root 外への脱出を拒否
+        return rp
+    skip("outside_root")
+    return None
+
+
+def _is_real_dir(current_dir: Path, expected: Path) -> bool:
+    """`current_dir` の実体が今も `expected` か（途中の階層の差し替えも見る）。確かめられなければ False。"""
+    try:
+        return current_dir.resolve(strict=True) == expected
+    except (OSError, RuntimeError):   # Python 3.12 はリンクの循環を RuntimeError で知らせる
+        return False
+
+
+_DIR_CHECK_ENTRIES = 64  # フォルダの実体の確認 1 回でまとめて扱うエントリ数
+
+
+def _files_with_stat(entries: list, current_dir: Path, root: Path, rootr: Path, stack: list, skip,
+                     strict: bool, deadline: float | None, stats: dict, first: bool):
+    """1 フォルダ分の `entries` の通常ファイルを `safe_files` と同じ形で返す（下のフォルダは `stack` に足す）。
+    ① `_DIR_CHECK_ENTRIES` 件ずつ lstat する（`first`＝走査で最初の通常ファイルがまだなら、見つけた 1 件で区切って先に返す）
+    ② その後でフォルダの実体を 1 回確かめ、変わっていなければ lstat を `stats` に入れて返す
+    ③ 変わった・確かめられないときは、1 件ごとに実体を確かめ、lstat は使わせない（`stats` は None）。root の外へ出るフォルダには降りない
+    戻り値は次のフォルダへ渡す `first`。
+    """
+    real_dir = rootr / current_dir.relative_to(root)
+    start = 0
+    while start < len(entries):
+        if deadline is not None and time.monotonic() > deadline:
+            raise ScopeWalkDeadlineExceeded("scope 走査がデッドラインを超えました")
+        found, dirs = [], []
+        for p in entries[start:start + _DIR_CHECK_ENTRIES]:
+            start += 1
+            try:
+                st = os.lstat(p)
+            except OSError as e:
+                if strict:
+                    raise
+                skip("unreadable_file", at=current_dir, err=e)
+                continue
+            kind = _kind_of(st)
+            if kind == "symlink":
+                skip("symlink")
+            elif kind == "dir" and not is_vcs_dir_name(p.name):
+                dirs.append(p)
+            elif kind == "file" and not text_kind.is_noise(p.name, p.suffix.lower()):
+                found.append((p, st))
+                if first:
+                    first = False
+                    break
+        same = bool(found or dirs) and _is_real_dir(current_dir, real_dir)
+        stack.extend(p for p in dirs if same or _resolved_inside(p, rootr, skip, strict) is not None)
+        for p, st in found:
+            rp = real_dir / p.name if same else _resolved_inside(p, rootr, skip, strict)
+            if rp is not None:
+                rel = p.relative_to(root).as_posix()
+                stats[rel] = st if same else None
+                yield rp, rel
+    if deadline is not None and time.monotonic() > deadline:
+        raise ScopeWalkDeadlineExceeded("scope 走査がデッドラインを超えました")
+    return first
+
+
 def safe_files(root, *, strict: bool = False, deadline: float | None = None, also=None,
-               skipped: dict | None = None, unreadable: list | None = None):
+               skipped: dict | None = None, unreadable: list | None = None, stats: dict | None = None):
     """`root` 配下の実ファイルを列挙する（symlink の file/dir は辿らない・root 外へ出ない）。要素は `(resolved_path, rel_posix)`。
 
     - `also`: 第2の root（アーカイブ展開先）も同じ規律で列挙して連結する（1 段のみ）。存在しなければ何も足さない。
@@ -126,12 +202,16 @@ def safe_files(root, *, strict: bool = False, deadline: float | None = None, als
     - `skipped`: 渡すと、走査で数えられなかったものの件数を `WALK_SKIPPED_KEYS` ごとに足す（`symlink`＝辿らなかったシンボリックリンク／
       `unreadable_dir`＝列挙できなかったフォルダ／`unreadable_file`＝種別・実体を取れなかったエントリ／`outside_root`＝root の外へ出る実体）。
       列挙の結果は変えない。名前は持たない（件数のみ）。`unreadable`: 渡すと、読み切れなかったフォルダの rel（root は `.`）を足す（途中で消えたものは足さない）。
+    - `stats`: 渡すと、種別の判定に使った lstat の結果を、返す直前に `stats[rel]` へ入れる（受け取った側が取り出す）。フォルダの実体の確認は
+      ファイルごとでなく `_DIR_CHECK_ENTRIES` 件ごとにまとめる（最初の通常ファイルだけは待たずに返す）。無い・None のときは受け取った側が自分で stat する。
+      守ること: 返るたびに時間のかかる処理をする呼び出しでは渡さない（確認から使うまでの間が空く）。lstat の後でファイル自体が
+      リンクに替わっても列挙に残る。中身を開く前に `WalkSnapshot.files_for` かリンクを辿らない open で確かめ直す。
     - `walk_reuse_scope()` の中で `reuse_walk()` が済んでいれば、同じ root の走査は歩かずその列挙を返す（`deadline` を渡す呼び出しは対象外）。
     """
     # `also` が実在するときだけ連結する（無ければ単一 root の走査のまま）。
     if also is not None and Path(also).is_dir():
-        yield from safe_files(root, strict=strict, deadline=deadline, skipped=skipped, unreadable=unreadable)
-        yield from safe_files(also, strict=strict, deadline=deadline, skipped=skipped, unreadable=unreadable)
+        yield from safe_files(root, strict=strict, deadline=deadline, skipped=skipped, unreadable=unreadable, stats=stats)
+        yield from safe_files(also, strict=strict, deadline=deadline, skipped=skipped, unreadable=unreadable, stats=stats)
         return
     def _skip(key: str, n: int = 1, at=None, err=None) -> None:
         if skipped is not None:
@@ -142,9 +222,7 @@ def safe_files(root, *, strict: bool = False, deadline: float | None = None, als
     if reuse is not None and reuse.snapshot is not None and deadline is None:
         listed = reuse.snapshot.files_for(root, strict=strict, skip=_skip)
         if listed is not None:
-            for key, n in reuse.snapshot.skipped.items():
-                _skip(key, n)
-            (unreadable if unreadable is not None else []).extend(reuse.snapshot.unreadable)
+            reuse.snapshot.report_skipped(_skip, unreadable)
             yield from listed
             return
 
@@ -162,6 +240,7 @@ def safe_files(root, *, strict: bool = False, deadline: float | None = None, als
         return
     rootr = root.resolve()
     stack = [root]
+    first = True
     while stack:
         if deadline is not None and time.monotonic() > deadline:
             raise ScopeWalkDeadlineExceeded("scope 走査がデッドラインを超えました")
@@ -185,6 +264,11 @@ def safe_files(root, *, strict: bool = False, deadline: float | None = None, als
                 raise
             _skip("unreadable_dir", at=current_dir, err=e)
             continue
+        # lstat を渡す走査は、種別の判定から期限の確認までをまとめて行う。
+        if stats is not None:
+            first = yield from _files_with_stat(
+                entries, current_dir, root, rootr, stack, _skip, strict, deadline, stats, first)
+            continue
         for i, p in enumerate(entries):
             if (deadline is not None and i > 0
                     and i % _DEADLINE_CHECK_ENTRIES == 0
@@ -206,17 +290,9 @@ def safe_files(root, *, strict: bool = False, deadline: float | None = None, als
             elif kind == "file":
                 if text_kind.is_noise(p.name, p.suffix.lower()):  # ロックファイル・一時ファイルは数えない（開いた・閉じたで署名を変えない）
                     continue
-                try:
-                    rp = p.resolve()
-                except OSError as e:
-                    if strict:
-                        raise
-                    _skip("unreadable_file", at=current_dir, err=e)
-                    continue
-                if rp.is_relative_to(rootr):  # root 外への脱出を拒否
+                rp = _resolved_inside(p, rootr, _skip, strict)
+                if rp is not None:
                     yield rp, p.relative_to(root).as_posix()
-                else:
-                    _skip("outside_root")
         # 後処理完了時にも期限を確認する。
         if deadline is not None and time.monotonic() > deadline:
             raise ScopeWalkDeadlineExceeded("scope 走査がデッドラインを超えました")
@@ -263,6 +339,13 @@ class WalkSnapshot:
         except OSError:
             return None
         return _still_plain_files(self.root, self.files, skip, strict=strict) if same else None
+
+    def report_skipped(self, skip, unreadable: list | None) -> None:
+        """歩いたときに数えなかったものの件数を `skip` へ、読み切れなかったフォルダを `unreadable`（省略可）へ足す。"""
+        for key, n in self.skipped.items():
+            skip(key, n)
+        if unreadable is not None:
+            unreadable.extend(self.unreadable)
 
 
 class _WalkReuse:

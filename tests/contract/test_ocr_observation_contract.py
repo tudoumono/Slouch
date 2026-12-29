@@ -9,6 +9,7 @@ import textwrap
 from pathlib import Path
 from unittest import mock
 
+import pytest
 import yaml
 
 from sherpa.ingest import ai_observation, evidence_ir as IR, ocr_router, ocr_engine, ocr_text, ocr_worker
@@ -49,6 +50,8 @@ OCR_BOUND_FULL_FILES = (
     "sherpa/ingest/mem_free.py",
     "sherpa/ingest/ocr_settings.py",
     "sherpa/ingest/ocr_worker.py",
+    "sherpa/ingest/ocr_watchdog.py",
+    "sherpa/ingest/ocr_liveness.py",
     "sherpa/ingest/ocr_runtime.py",
     "sherpa/ingest/ocr_engine.py",
     "sherpa/ingest/ocr_input.py",
@@ -268,6 +271,31 @@ def test_fixed_compose_measurement_is_bound_to_current_worker_implementation():
     assert measurement["network_checks"]["outbound_ipv4_connection_rejected"] is True
     assert measurement["image_inventory"]["real_sbom_complete"] is False
     assert measurement["image_inventory"]["legal_review_complete"] is False
+
+
+@pytest.mark.parametrize("relative", ["sherpa/ingest/ocr_watchdog.py", "sherpa/ingest/ocr_liveness.py"])
+def test_binding_covers_worker_supervision_sources(tmp_path, monkeypatch, relative):
+    """監視のファイルは束縛の対象で、処理の変更だけに反応し、ファイルが無ければ計算を止める（合成の木で確かめる）。"""
+    assert relative in OCR_BOUND_FULL_FILES
+    monkeypatch.setitem(globals(), "OCR_BOUND_FULL_FILES", (relative,))
+    for name in ("requirements.txt", "constraints.txt"):
+        (tmp_path / name).write_text("", encoding="utf-8")
+    (tmp_path / "docker-compose.yml").write_text("services: {ocr-worker: {}}\n", encoding="utf-8")
+    source = tmp_path / relative
+    source.parent.mkdir(parents=True)
+
+    source.write_text("LIMIT = 1\n", encoding="utf-8")
+    baseline = compute_ocr_implementation_binding(tmp_path)
+    source.write_text('"""説明"""\n# 注記\nLIMIT  =  1\n', encoding="utf-8")
+    assert compute_ocr_implementation_binding(tmp_path) == baseline
+
+    source.write_text("LIMIT = 2\n", encoding="utf-8")
+    changed = compute_ocr_implementation_binding(tmp_path)
+    assert {name for name in baseline if changed[name] != baseline[name]} == {relative}
+
+    source.unlink()
+    with pytest.raises(FileNotFoundError):
+        compute_ocr_implementation_binding(tmp_path)
 
 
 def test_route_manifest_does_not_create_generation_id_digest_cycle():

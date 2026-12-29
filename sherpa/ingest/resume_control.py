@@ -19,9 +19,13 @@ import uuid
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from .. import embed_config, store
-from . import background, recovery_context
+from . import background, prescan, recovery_context
+
+if TYPE_CHECKING:
+    from .resume_estimate import Source
 
 _log = logging.getLogger("sherpa")
 
@@ -100,7 +104,7 @@ class _Conditions:
     rows: int
     dim: int
     dim_known: bool
-    source_sig: str
+    source: Source               # 原本の署名と明細。この確認の印と見積もりにだけ使う
 
 
 _change: ContextVar[_Change | None] = ContextVar("ingest_resume_change", default=None)
@@ -246,29 +250,31 @@ def _current_dim(world: str, live: dict, stop: _Stop, *, pinned: bool) -> tuple[
 
 
 def _inspect(world: str, data: dict | None, *, before: int | None = None, token: str | None = None) -> _Conditions:
-    from . import source_scan
+    from . import resume_estimate, source_scan
     row = store.get_world(world)
     if not row:
         raise Refused("missing")
     live = _unpublished_live(world, row, data)
     stop = _last_stop(world, before=before, token=token)
     dim, known = _current_dim(world, live, stop, pinned=data is not None)
-    source = source_scan.world_state(world)
-    scan = getattr(source, "scan", None)
-    if source[0] is None or scan is None or not scan.walk.complete:
+    source = resume_estimate.Source.of(
+        source_scan.world_state(world, progress=prescan.counter("原本の一覧を確認しています")))
+    if source.sig is None or not source.complete:
         raise Refused("source")
     return _Conditions(world, row, data, live, stop, embed_config.effective_embed_table_max_rows(live["settings"]),
-                       dim, known, source[0])
+                       dim, known, source)
 
 
 # ---- 見積もりと確認の印 ----
 
-def _options(now: _Conditions, asked: tuple[int, int] | None) -> list[dict]:
+def _options(now: _Conditions, asked: tuple[int, int] | None, selected: tuple[int, int] | None = None) -> list[dict]:
+    """見せる条件の見積もり。`selected` があれば、見せた条件に含まれるときだけ、その 1 つを照合して返す。"""
     from ..publication import binding
     from . import resume_estimate
     rows, dim = asked or (None, None)
     with binding.select(now.world, now.live):
-        found = resume_estimate.options(now.world, rows=now.rows, dim=now.dim, requested_rows=rows, requested_dim=dim)
+        found = resume_estimate.options(now.world, rows=now.rows, dim=now.dim, requested_rows=rows, requested_dim=dim,
+                                        source=now.source, selected=selected)
     return [_checked(now, option) for option in found]
 
 
@@ -295,7 +301,7 @@ def _token(now: _Conditions, asked: tuple[int, int] | None) -> str:
     saved = [now.data["revision"], now.live["id"]] if now.data else None
     return shown + ":" + manifest.digest([
         now.world, now.row["root_path"], now.row["created_at"].timestamp(), now.stop.run_id, saved,
-        now.live["settings"], now.rows, now.dim, now.dim_known, now.source_sig, shown])
+        now.live["settings"], now.rows, now.dim, now.dim_known, now.source.sig, shown])
 
 
 def _confirm(now: _Conditions, rows: int, dim: int, token: str) -> None:
@@ -305,7 +311,7 @@ def _confirm(now: _Conditions, rows: int, dim: int, token: str) -> None:
     asked = (int(match[1]), int(match[2])) if match[1] else None
     if not hmac.compare_digest(_token(now, asked), token):
         raise Refused("stale")
-    option = next((o for o in _options(now, asked) if (o["rows"], o["dim"]) == (rows, dim)), None)
+    option = next(iter(_options(now, asked, (rows, dim))), None)
     if option is None:
         raise Refused("not_offered")
     if not option["allowed"]:

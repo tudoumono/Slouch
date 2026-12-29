@@ -13,12 +13,18 @@ import pytest
 
 from sherpa.ingest import ingest_worker as worker
 from sherpa.ingest import ocr_activation as activation
+from sherpa.ingest import ocr_watchdog
 
 SECRET = "dummy-secret-output"
 
 
 def _sample(worker_id="sample-1"):
     return {"worker_id": worker_id, "metadata": {"samples_only": True}}
+
+
+def _manual(worker_id="sample-1"):
+    """自動復旧の上限に達し、手動の再起動を待つ見本専用のワーカー。"""
+    return {**_sample(worker_id), "available": False, "unavailable_reason": ocr_watchdog.MANUAL_REASON}
 
 
 def _world(**changes):
@@ -163,6 +169,8 @@ def test_missing_run_dir_is_created_privately(host, monkeypatch):
     {"workers": []},
     {"workers": [{"worker_id": "normal", "metadata": {}}]},
     {"workers": [_sample(), {"worker_id": "normal", "metadata": None}]},
+    {"workers": [_manual()]},
+    {"workers": [_sample(), _manual("sample-2")]},
     {"worlds": []},
     {"worlds": [_world(), _world(world_id="other")]},
     {"worlds": [_world(last_sig=None)]},

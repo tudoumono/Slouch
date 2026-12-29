@@ -11,7 +11,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from . import json_io, text_encoding
+from . import json_io, run_flags, text_encoding
 from . import scope_infer as si
 from . import worlds
 from .ingest import archive_extract, importance, text_kind
@@ -441,40 +441,36 @@ def manifest_doctype_count_from_root(manifest: dict, root) -> int:
     return count
 
 
-def last_run_flags(world: str, *, deadline: float | None = None) -> list | None:
+def last_run_flags(world: str, *, deadline: float | None = None, run: dict | None = None) -> list | None:
     """直近の ingest run（`store.get_latest_run_summary`）の `extraction_snapshot.flags`。
+    `run`（省略可）: 呼び出し元が同じ時点で読んだ直近 run（`extraction_snapshot` 込み・run が無ければ空 dict）。渡すと DB を引かない。
     `deadline`（省略可・`time.monotonic()` 系の絶対期限）: 残り時間を接続／SQL の statement timeout として渡す。超過時・DB 例外時は warning を残して `None`（＝確認できなかった。「blocked 無し」と混同させない）。
     run 自体が無い／flags が無ければ空リスト。`source_doc_ids` を持たない狭い SELECT を使う（`public_documents_page` が共有ロック中に呼ぶため、重い列を読まない）。
     """
     from . import store
-    kwargs = {}
-    if deadline is not None:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            _log.warning("last_run_flags: world=%s 呼び出し時点で既に期限切れのため直近 run を確認しません", world)
+    if run is None:
+        kwargs = {}
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _log.warning("last_run_flags: world=%s 呼び出し時点で既に期限切れのため直近 run を確認しません", world)
+                return None
+            kwargs = {"connect_timeout": remaining, "statement_timeout_ms": max(1, int(remaining * 1000))}
+        try:
+            run = store.get_latest_run_summary(world, **kwargs)
+        except Exception as e:
+            _log.warning("last_run_flags: world=%s 直近 ingest run の取得に失敗しました: %s", world, e)
             return None
-        kwargs = {"connect_timeout": remaining, "statement_timeout_ms": max(1, int(remaining * 1000))}
-    try:
-        last = store.get_latest_run_summary(world, **kwargs)
-    except Exception as e:
-        _log.warning("last_run_flags: world=%s 直近 ingest run の取得に失敗しました: %s", world, e)
-        return None
-    snap = (last or {}).get("extraction_snapshot")
-    snap = snap if isinstance(snap, dict) else {}
-    flags = snap.get("flags")
-    return flags if isinstance(flags, list) else []
+    return run_flags.flags_of(run)
 
 
-def last_run_blocked_docs(world: str, *, deadline: float | None = None) -> dict | None:
+def last_run_blocked_docs(world: str, *, deadline: float | None = None, run: dict | None = None) -> dict | None:
     """直近 run の blocked flag（doc 付きのみ）を `{doc: reason}` で返す。`None`＝確認できなかった（呼び出し元は空 dict と区別し、黙って「使えます」にしない）。
     既定 accepts の言語（cobol/copybook/jcl）は `resolve_lazy` が内容を読まないため、`classify_document` だけでは実読込の失敗を検知できない。実際にファイルを開いた直近 run の結果を突き合わせる材料。
+    `run` は `last_run_flags` へそのまま渡す。
     """
-    flags = last_run_flags(world, deadline=deadline)
-    if flags is None:
-        return None
-    return {f["doc"]: f["reason"] for f in flags
-            if isinstance(f, dict) and f.get("action") == "blocked"
-            and isinstance(f.get("doc"), str) and f.get("reason")}
+    flags = last_run_flags(world, deadline=deadline, run=run)
+    return None if flags is None else run_flags.blocked_docs(flags)
 
 
 def _office_convertible() -> set:

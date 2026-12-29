@@ -699,7 +699,7 @@ class _Listing:
     def __init__(self, n: int):
         self.n = n
 
-    def __call__(self, root, deadline=None):
+    def __call__(self, root, deadline=None, stats=None):
         entry = self._Entry()
         for i in range(self.n):
             yield entry, f"d{i // 1000:03d}/f{i:06d}.txt"

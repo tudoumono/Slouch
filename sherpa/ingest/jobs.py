@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from typing import Callable
 
 from .. import store, webhooks, world_admin_service, worlds
-from . import replace_guard
+from . import prescan, replace_guard
 from .runs import full_run, rag_rewrite, reconvert_one, stage_progress
 
 _log = logging.getLogger("sherpa")
@@ -42,6 +42,7 @@ def _refresh(world: str, payload: dict, run_id: int) -> None:
 
 
 def _rebind(world: str, payload: dict, run_id: int) -> None:
+    prescan.report("新しい参照先のフォルダを確認しています")
     world_admin_service.rebind(world, payload["path"], label=payload.get("label"), run_id=run_id)
 
 
@@ -183,5 +184,9 @@ def run_job(op: str | None, world: str, payload: dict | None, run_id: int) -> No
     if not (op == "refresh" and (payload or {}).get("resume")):
         updates.check(world, op)
     from .. import embedding_choice
-    with embedding_choice.selected((payload or {}).get("embedding", "normal")):
-        fn(world, payload or {}, run_id)
+    payload = payload or {}
+    # 1 ファイルのやり直しは、受付の進み具合にある `rel` を残す（画面が対象の資料を見分ける）
+    early = stage_progress._RunProgress(run_id, world, fail_note="取り込み自体は継続",
+                                        extra={"rel": payload["rel"]} if "rel" in payload else None)
+    with embedding_choice.selected(payload.get("embedding", "normal")), prescan.reporting(early.prescan):
+        fn(world, payload, run_id)

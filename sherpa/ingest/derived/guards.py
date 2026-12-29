@@ -17,9 +17,12 @@ _PDF_FILE_CAP_BYTES = env_int(
     "SHERPA_PDF_FILE_CAP_BYTES", 100 * 1024 * 1024, 1024 * 1024, 1024 * 1024 * 1024)
 
 
-def _office_size_exceeded(rp: Path, ext: str) -> bool:
-    """変換前の入口サイズ超過判定（Office 系・PDF は別 cap）。stat 失敗はサイズ超過として扱わない（実読込の失敗は別経路が拾う）。"""
+def _office_size_exceeded(rp: Path, ext: str, size: int | None = None) -> bool:
+    """変換前の入口サイズ超過判定（Office 系・PDF は別 cap）。stat 失敗はサイズ超過として扱わない（実読込の失敗は別経路が拾う）。
+    `size` は呼び出し側が直前に測った原本の大きさ（None ならここで測る）。"""
     cap = _PDF_FILE_CAP_BYTES if ext == ".pdf" else _OFFICE_FILE_CAP_BYTES
+    if size is not None:
+        return size > cap
     try:
         return rp.stat().st_size > cap
     except OSError:

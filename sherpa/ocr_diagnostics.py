@@ -7,7 +7,7 @@ import uuid
 
 from . import ops_stop
 from .check_steps import step
-from .ingest import ocr_engine, ocr_memgate, ocr_switch
+from .ingest import ocr_engine, ocr_memgate, ocr_switch, ocr_watchdog
 from .store import worker_diagnostic as relay
 from .store import ocr_jobs
 
@@ -66,6 +66,8 @@ def _check(kind, settings):
     if not any((w["available"] or w.get("unavailable_reason") == "samples_only")
                and w["model_hashes_valid"] for w in workers):
         reason = "OCR を利用できません。ワーカーのモデルと実行環境を確認してください。"
+        if any(w.get("unavailable_reason") == ocr_watchdog.MANUAL_REASON for w in workers):
+            reason = "OCR ワーカーの自動復旧を停止しました。ログを確認し、OCR ワーカーを手動で再起動してください。"
         return {"status": "ng", "reason": reason, "stages": [step("ワーカーの準備", "ng", reason)]}
     return _request(kind, profile)
 

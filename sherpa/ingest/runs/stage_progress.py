@@ -8,7 +8,7 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 
 from ... import store
-from .. import substage
+from .. import prescan, substage
 
 # MD 変換（取り込み進行ログ）は専用ログ（sherpa.ingest.convert）へまとめる（`sherpa/log_setup.py`・`derived/base.py` と同じ系統）
 _log = logging.getLogger("sherpa.ingest.convert")
@@ -30,24 +30,32 @@ STAGE_LABELS = {
 class _RunProgress:
     """`ingest_runs.progress` の書き手。段（stage）と、その中の小さな段（`substage`）を 1 つの辞書にして書く。記録の失敗で取り込みを止めない。"""
 
-    def __init__(self, run_id, world, *, fail_note: str):
+    def __init__(self, run_id, world, *, fail_note: str, extra: dict | None = None):
         self.run_id = run_id
         self.world = world
         self.fail_note = fail_note
+        self.extra = extra or {}
         self.stage = None
         self.done = None
         self.total = None
         self.step: dict = {}
         self._lock = threading.Lock()
 
-    def set_stage(self, stage, done=None, total=None) -> None:
+    def set_stage(self, stage, done=None, total=None, *, label=None) -> None:
+        """段と件数を書く。`label` は小さな段にしない作業名（`prescan`）で、次に `label` なしで呼ぶと消える。"""
         if stage != self.stage:
             substage.end(quiet=True)       # 先に閉じる（ロックの順序: substage → この書き手）
         with self._lock:
-            if stage != self.stage:
+            if label is not None:
+                self.step = {"step_label": label}
+            elif stage != self.stage or "step" not in self.step:
                 self.step = {}
             self.stage, self.done, self.total = stage, done, total
         self._flush()
+
+    def prescan(self, label, done) -> None:
+        """本走査の前に原本を読む作業を、走査の段として書く。"""
+        self.set_stage("scanning", done, None, label=label)
 
     def set_step(self, info) -> None:
         with self._lock:
@@ -58,6 +66,7 @@ class _RunProgress:
         return STAGE_LABELS.get(self.stage, self.stage or "")
 
     def attach(self) -> None:
+        prescan.close()
         substage.bind(self.set_step, self.stage_label)
 
     def _flush(self) -> None:
@@ -65,7 +74,7 @@ class _RunProgress:
             return
         with self._lock:
             payload = {"stage": self.stage, "stage_label": self.stage_label(),
-                       "done": self.done, "total": self.total, **self.step,
+                       "done": self.done, "total": self.total, **self.step, **self.extra,
                        "updated_at": datetime.now(timezone.utc).isoformat()}
         try:
             store.update_ingest_run_progress(self.run_id, payload)
@@ -85,6 +94,7 @@ class StageClock:
 
     def enter(self, stage: str | None) -> None:
         """今の段を閉じて `stage` に入る（None なら閉じるだけ）。"""
+        prescan.close()
         now = datetime.now(timezone.utc).isoformat()
         if self._current[0] is not None:
             self.timings[self._current[0]].update(

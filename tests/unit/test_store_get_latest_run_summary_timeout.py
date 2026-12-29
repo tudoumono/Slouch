@@ -60,6 +60,16 @@ def test_get_latest_run_summary_select_excludes_source_doc_ids(monkeypatch):
     assert "SELECT id, status, extraction_snapshot, progress, created_at" in fake.executed[0]
 
 
+def test_get_latest_run_summary_without_snapshot_selects_the_same_run_without_the_column(monkeypatch):
+    """`with_snapshot=False` は返す列だけが変わり、run の選び方（FROM 以降）は変わらない。"""
+    fake, _seen_kwargs = _patch(monkeypatch)
+    store_ingest.get_latest_run_summary("w1")
+    store_ingest.get_latest_run_summary("w1", with_snapshot=False)
+    (_, full_from), (light_cols, light_from) = (sql.split(" FROM ingest_runs ", 1) for sql in fake.executed)
+    assert light_cols == "SELECT id, status, progress, created_at"
+    assert light_from == full_from
+
+
 def test_get_latest_run_summary_without_timeout_args_passes_no_extra_kwargs(monkeypatch):
     """省略時（既定 None）は connect_timeout を一切渡さず、SET LOCAL statement_timeout も発行しない
     ——既存呼び出し元（`routers/world_admin/run_summary.py::_ingest_summary`）は無変更。"""

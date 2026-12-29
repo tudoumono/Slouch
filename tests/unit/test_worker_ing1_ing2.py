@@ -483,8 +483,8 @@ def test_ingest_summary_db_failure_propagates_not_zeroes(monkeypatch):
 
 
 def test_scan_dir_reports_progress_counts(tmp_path):
-    """走査段の件数進捗（2026-09-04・実環境「走査段が無音」対応）: `_scan_dir(progress=...)` が
-    `_SCAN_PROGRESS_INTERVAL` 件ごと＋最後に走査済み件数を単調増加で報告する。"""
+    """走査段の件数進捗: `_scan_dir(progress=...)` が、初件・`_SCAN_PROGRESS_INTERVAL` 件ごと・最後に
+    走査済み件数を単調増加で報告する。"""
     from sherpa.ingest import source_scan
     for i in range(7):
         (tmp_path / f"f{i}.txt").write_text("x", encoding="utf-8")
@@ -497,5 +497,5 @@ def test_scan_dir_reports_progress_counts(tmp_path):
     finally:
         source_scan._SCAN_PROGRESS_INTERVAL = orig
     assert len(parts) == 7
-    assert calls == [3, 6, 7]
+    assert calls == [1, 3, 6, 7]
 

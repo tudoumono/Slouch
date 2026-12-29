@@ -203,9 +203,9 @@ def test_dense_xlsx_is_measured_once_and_archive_tree_is_estimated_separately(en
     opened = []
     real_measure = de.measure_ooxml
 
-    def measure(stream, *args, **kwargs):
-        opened.append(os.fstat(stream.fileno()).st_ino)
-        return real_measure(stream, *args, **kwargs)
+    def measure(book, *args, **kwargs):
+        opened.append(os.fstat(book.fp.fileno()).st_ino)
+        return real_measure(book, *args, **kwargs)
 
     def write_dense(path, rows):
         path.parent.mkdir(parents=True, exist_ok=True)

@@ -13,6 +13,7 @@ from . import graph, importance, resolve_settings
 from .analyzers import registry as analyzer_registry
 
 _SCAN_PROGRESS_INTERVAL = 500   # 走査進捗の報告間隔（ファイル数）
+_SCAN_PROGRESS_SECONDS = 5.0    # 件数の間隔に届かなくても報告する間隔（秒）
 
 
 @dataclass
@@ -33,20 +34,27 @@ class _WorldState(tuple):
 def _scan_walk(wd, progress=None) -> _Scan:
     """`wd` 配下の対象ファイルを 1 回だけ歩き、列挙（`walk`）と `(rel, mtime_ns, ctime_ns, size)` のソート済みリスト（`parts`）を返す。
 
-    `progress`（省略可）は走査済みファイル数を `_SCAN_PROGRESS_INTERVAL` 件ごとと最後に報告する。"""
-    files, parts, skipped, unreadable = [], [], {}, []
+    `progress`（省略可）は走査済みファイル数を、初件・`_SCAN_PROGRESS_INTERVAL` 件ごと・前の報告から `_SCAN_PROGRESS_SECONDS` 秒
+    たった後のファイル・最後に報告する（最後の件数を報告済みなら繰り返さない）。"""
+    files, parts, skipped, unreadable, stats = [], [], {}, [], {}
+    reported = None
     started_at = datetime.now(timezone.utc).isoformat()
-    started_mono = time.monotonic()
-    for rp, rel in scope_infer.safe_files(wd, skipped=skipped, unreadable=unreadable):
+    started_mono = reported_mono = time.monotonic()
+    for rp, rel in scope_infer.safe_files(wd, skipped=skipped, unreadable=unreadable, stats=stats):
         files.append((rp, rel))
+        st = stats.pop(rel, None)
         try:
-            st = rp.stat()
+            if st is None:
+                st = rp.stat()
             parts.append((rel, st.st_mtime_ns, st.st_ctime_ns, st.st_size))   # ctime も含める
         except OSError:
             parts.append((rel, None, None, None))
-        if progress is not None and len(parts) % _SCAN_PROGRESS_INTERVAL == 0:
-            progress(len(parts))
-    if progress is not None:
+        if progress is not None:
+            count, now = len(parts), time.monotonic()
+            if count == 1 or count % _SCAN_PROGRESS_INTERVAL == 0 or now - reported_mono >= _SCAN_PROGRESS_SECONDS:
+                progress(count)
+                reported, reported_mono = count, now
+    if progress is not None and reported != len(parts):
         progress(len(parts))
     parts.sort()
     return _Scan(scope_infer.WalkSnapshot.from_walk(wd, files, skipped, unreadable), parts,

@@ -6,6 +6,7 @@ import threading
 from array import array
 from contextlib import nullcontext
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -53,8 +54,8 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(de, "place_filesystems", lambda _world: _shared(1000 * de.GIB))
     monkeypatch.setattr(conv_cache, "_current_conv_cache_pipeline_sig", lambda: "sig")
 
-    def world_state(_world):
-        scan = source_scan._scan_walk(root)
+    def world_state(_world, progress=None):
+        scan = source_scan._scan_walk(root, progress)
         state = source_scan._WorldState(("sig", source_scan._manifest(scan.parts)))
         state.scan = scan
         return state
@@ -255,7 +256,7 @@ def control(world, monkeypatch):
     row = {"world_id": WORLD, "root_path": str(world), "created_at": datetime(2026, 12, 1, tzinfo=timezone.utc)}
     runs = [{"id": 10, "status": "failed", "op": "register", "payload": {},
              "extraction_snapshot": {"op": "register", "interrupted": True, "stop_reason": "low_disk"}}]
-    env = SimpleNamespace(runs=runs, publication=publication, queued=[], synced=[])
+    env = SimpleNamespace(runs=runs, publication=publication, queued=[], synced=[], progress=[])
 
     def history(_world, limit, *, before=None):
         return deepcopy([run for run in reversed(runs) if before is None or run["id"] < before][:limit])
@@ -279,6 +280,7 @@ def control(world, monkeypatch):
     for target, name, value in (
             (store, "get_world", lambda _world: dict(row)), (store, "world_lock", lambda *_a, **_kw: nullcontext()),
             (store, "_read_system_settings_fresh", dict), (store, "finish_ingest_run", finish),
+            (store, "update_ingest_run_progress", lambda run_id, payload: env.progress.append((run_id, payload))),
             (ingest_history, "list_recent_run_requests", history),
             (replace_guard, "finish_run", lambda _world, run_id, **kw: finish(run_id, **kw)),
             (replace_guard, "settings_pinned", nullcontext), (resolve_settings, "pinned", lambda _world: nullcontext()),
@@ -313,6 +315,171 @@ def test_stop_while_applying_is_resumed_at_startup(control, stop_arrivals, monke
     assert resume.resume_interrupted() == [WORLD] and control.queued == [payload]
     control.start(control.queued[0], 12)
     assert control.publication["live"]["settings"]["embed_table_max_rows"] == 50 and control.synced == [50]
+
+
+@pytest.fixture
+def walks(world, monkeypatch):
+    """原本を歩くたびに 1 件増える。"""
+    seen, walk = [], source_scan.world_state
+
+    def world_state(name, progress=None):
+        seen.append(name)
+        return walk(name, progress)
+
+    monkeypatch.setattr(source_scan, "world_state", world_state)
+    return seen
+
+
+def test_given_scan_gives_the_same_estimate_without_walking(world, walks):
+    _save_vectors(_texts(20)[:2], 256)
+    source = resume_estimate.Source.of(source_scan.world_state(WORLD))
+    walks.clear()
+    given = _options(requested_rows=10, requested_dim=64, source=source)
+    assert walks == []
+    assert given == _options(requested_rows=10, requested_dim=64) and given[20, 1024]["allowed"]
+    assert walks == [WORLD]
+
+
+def test_each_confirmation_walks_exactly_once(world, control, walks):
+    def asked():
+        return {"rows": 50, "dim": 1024, "token": resume_control.plan(WORLD, rows=50)["token"]}
+
+    change = asked()
+    assert len(walks) == 1
+    assert asked() == change and len(walks) == 2             # 前の要求の結果を使わない
+    assert resume_control.accept(WORLD, **change) == change and len(walks) == 3
+    control.start({"resume": change, "confirm_cost": True, "uid": "admin"}, 11)
+    assert len(walks) == 4 and control.synced == [50]        # 受付の結果を実行に使わない
+
+
+def test_source_changed_after_the_scan_is_refused_at_accept(world, control, walks, monkeypatch):
+    walk = source_scan.world_state
+
+    def signed(name, progress=None):
+        found = walk(name, progress)
+        result = source_scan._WorldState((source_scan._sig(found.scan.parts), found[1]))
+        result.scan = found.scan
+        return result
+
+    monkeypatch.setattr(source_scan, "world_state", signed)
+    token = resume_control.plan(WORLD, rows=50)["token"]
+    _change_source(world)
+    with pytest.raises(resume_control.Refused) as caught:
+        resume_control.accept(WORLD, 50, 1024, token)
+    assert caught.value.code == "stale" and len(walks) == 2
+
+
+def _move_root(root, _source):
+    root.rename(root.with_name("moved"))
+
+
+def _link_root(root, _source):
+    moved = root.with_name("moved")
+    root.rename(moved)
+    root.symlink_to(moved, target_is_directory=True)
+
+
+def _incomplete(_root, source):
+    source.scan.walk = replace(source.scan.walk, complete=False)
+
+
+def _not_walked(_root, source):
+    source.scan.walk = replace(source.scan.walk, walked=False)
+
+
+def _no_scan(_root, source):
+    source.scan = None
+
+
+def _unreadable_file(_root, source):
+    source[1][REL] = [None, None, None]
+
+
+@pytest.mark.parametrize("damage", [_move_root, _link_root, _incomplete, _not_walked, _no_scan, _unreadable_file])
+def test_unusable_given_scan_allows_nothing(world, walks, damage):
+    source = source_scan.world_state(WORLD)
+    damage(world, source)
+    found = _options(source=resume_estimate.Source.of(source))
+    assert len(walks) == 1 and len(found) == 5
+    assert all(not item["allowed"] and item["peak_bytes"] is None and item["warnings"] for item in found.values())
+
+
+def test_given_scan_of_another_root_allows_nothing(world, walks):
+    source = resume_estimate.Source.of(source_scan.world_state(WORLD))
+    other = world.with_name("other")
+    other.mkdir()
+    with worlds.pin_world_root(WORLD, other):
+        assert not any(item["allowed"] for item in _options(source=source).values())
+    assert len(walks) == 1 and _options(source=source)[20, 1024]["allowed"]
+
+
+@pytest.fixture
+def work_done(monkeypatch):
+    """変換結果を読んだ回数・埋め込みを照合した次元・空きと比べた回数。処理は実物を通す。"""
+    done = SimpleNamespace(reads=0, dims=[], spaces=0)
+    read, count, assess = doc_chunks._iter_doc_chunk_records, saved_vectors.SavedVectors.count, de.assess
+
+    def counted_read(*args, **kwargs):
+        done.reads += 1
+        return read(*args, **kwargs)
+
+    def counted_count(saved, texts, dim):
+        done.dims.append(dim)
+        return count(saved, texts, dim)
+
+    def counted_assess(*args, **kwargs):
+        done.spaces += 1
+        return assess(*args, **kwargs)
+
+    monkeypatch.setattr(doc_chunks, "_iter_doc_chunk_records", counted_read)
+    monkeypatch.setattr(saved_vectors.SavedVectors, "count", counted_count)
+    monkeypatch.setattr(de, "assess", counted_assess)
+    return done
+
+
+@pytest.mark.parametrize("choice", [(20, 1024), (50, 256), (10, 64)])
+def test_selected_condition_matches_the_full_estimate_with_less_work(world, work_done, choice):
+    _save_vectors(_texts(20)[:2], 1024)
+    _save_vectors(_texts(50)[:1], 256)
+    work_done.reads = 0
+    everything = _options(requested_rows=10, requested_dim=64)
+    assert (work_done.reads, set(work_done.dims), work_done.spaces) == (3, {1024, 256, 128, 64}, 6)
+
+    work_done.reads, work_done.dims, work_done.spaces = 0, [], 0
+    assert _options(requested_rows=10, requested_dim=64, selected=choice) == {choice: everything[choice]}
+    assert (work_done.reads, set(work_done.dims), work_done.spaces) == (1, {choice[1]}, 1)
+
+
+def test_condition_that_was_not_shown_is_not_estimated(world, walks, work_done):
+    assert _options(selected=(10, 64)) == {}
+    assert walks == [] and (work_done.reads, work_done.spaces) == (0, 0)
+
+
+def test_source_facts_do_not_keep_the_file_listing(world):
+    state = source_scan.world_state(WORLD)
+    assert state.scan.walk.files and state.scan.parts
+    source = resume_estimate.Source.of(state)
+    assert vars(source) == {"sig": "sig", "manifest": state[1], "complete": True, "root": world.resolve()}
+
+
+def test_accept_and_worker_compare_space_only_for_the_chosen_condition(world, control, work_done):
+    change = {"rows": 50, "dim": 1024, "token": resume_control.plan(WORLD, rows=50)["token"]}
+    assert work_done.spaces == 6
+    assert resume_control.accept(WORLD, **change) == change and work_done.spaces == 7
+    control.start({"resume": change, "confirm_cost": True, "uid": "admin"}, 11)
+    assert work_done.spaces == 8 and control.synced == [50]
+
+
+def test_accept_uses_the_current_space_of_the_chosen_condition(world, control, monkeypatch):
+    view = resume_control.plan(WORLD, rows=50)
+    chosen = next(item for item in view["options"] if (item["rows"], item["dim"]) == (50, 1024))
+    enough = chosen["free_bytes"] - chosen["margin_bytes"]
+    monkeypatch.setattr(de, "place_filesystems", lambda _world: _shared(enough))
+    assert resume_control.accept(WORLD, 50, 1024, view["token"])["rows"] == 50
+    monkeypatch.setattr(de, "place_filesystems", lambda _world: _shared(enough - 1))
+    with pytest.raises(resume_control.Refused) as caught:
+        resume_control.accept(WORLD, 50, 1024, view["token"])
+    assert caught.value.code == "no_space"
 
 
 def _checked_needs(monkeypatch, root):

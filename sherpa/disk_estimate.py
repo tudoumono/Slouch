@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -22,7 +23,9 @@ from . import disk_estimate_dim, embed_config, es_publish, log_files, log_setup,
 from .ingest import text_kind; from .ingest.derived import base, ocr_routes
 from .ingest.analyzers import registry as analyzer_registry
 from .ingest.archive_extract import archive_kind
-from .disk_sources import COEFS, FAMILIES, MB, _DERIVED_FILE_BYTES, add_xlsx_vectors, count_ooxml_media, measure_ooxml, xlsx_vectors
+from .disk_sources import COEFS, MB, _DERIVED_FILE_BYTES, _MEASURED_FAMILIES, _add, _new_counts
+from .disk_sources import count_ooxml_media, measure_ooxml, xlsx_vectors
+from .disk_sources import MeasuredSources  # noqa: F401 -- 取り込み側が `disk_estimate.MeasuredSources` で使う
 from . import disk_estimate_cache
 from .disk_estimate_cache import _cache_row_bytes, _f32_row_bytes, _uses_large_cache_pages
 
@@ -110,22 +113,8 @@ PLACES = tuple(PLACE_LABELS)
 
 STATUS_ORDER = {"ok": 0, "unknown": 1, "tight": 2, "short": 3}
 
-_MEASURED_FAMILIES = ("docx", "xlsx", "pptx")
+
 # ---- 原本を数える ----
-
-class MeasuredSources(dict):
-    """中身を数えた結果 `{相対パス: (派生物のバイト数, チャンク数)}`。`media` は埋め込み画像の数（数えられた資料だけ）。"""
-
-    def __init__(self, measured=(), media: dict | None = None):
-        super().__init__(measured)
-        self.media = dict(media or {})
-
-
-def _new_counts() -> dict:
-    # measured: 中身を数えられたファイルの [件数, 原本の大きさ, 派生物のバイト数, チャンク数]（族ごと）。
-    return {"families": {f: [0, 0] for f in FAMILIES}, "legacy_max": 0,
-            "measured": {f: [0, 0, 0.0, 0.0] for f in _MEASURED_FAMILIES}}
-
 
 def _family_sets() -> tuple[frozenset, frozenset]:
     source = frozenset(analyzer_registry.registered_extensions()) | text_kind.CODE_EXT
@@ -154,28 +143,28 @@ def family_of(rel: str, source_ext: frozenset, text_ext: frozenset) -> str:
     return "other"
 
 
-def _add(counts: dict, family: str, size: int, measured: tuple[float, float] | None = None,
-         *, registration_rel: str | None = None, media: int | None = None) -> None:
-    if family in _MEASURED_FAMILIES and media is not None:
-        counts["ocr_media"] = counts.get("ocr_media", 0) + media
-    elif family in _MEASURED_FAMILIES or family in ("legacy", "archive"):
-        counts["ocr_unknown"] = counts.get("ocr_unknown", 0) + 1
-    if registration_rel and family in {"docx", "xlsx", "pptx", "pdf", "legacy", "image"}:
-        # 原本ごとの枠と md・rag・ir の下で、親階層をそれぞれ作り直す。
-        key = "image_dirs" if family == "image" else "conversion_dirs"
-        counts[key] = counts.get(key, 0) + 4 + 3 * registration_rel.count("/")
-    c = counts["families"][family]
-    c[0] += 1
-    c[1] += size
-    if family == "legacy" and size > counts["legacy_max"]:
-        counts["legacy_max"] = size
-    if measured is not None:
-        m = counts["measured"][family]
-        m[0] += 1
-        m[1] += size
-        m[2] += measured[0]
-        m[3] += measured[1]
-        add_xlsx_vectors(counts, measured)
+def inspect_ooxml(source, family: str, *, deadline: float) -> tuple:
+    """ZIP を 1 回だけ開き、`(measure_ooxml の結果, 埋め込み画像の数)` を返す。数えられなかった方だけを None にする。"""
+    try:
+        zf = zipfile.ZipFile(source)
+    except Exception:
+        _log.debug("disk_estimate: ZIP を開けませんでした", exc_info=True)
+        return None, None
+    with zf:
+        return measure_ooxml(zf, family, deadline=deadline), count_ooxml_media(zf)
+
+
+def _inspect_listed(path, family: str, st, *, deadline: float) -> tuple:
+    """列挙で得た `st` と同じ原本だけを、リンクを辿らずに開いて数える。替わっていれば `(None, None)`。"""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            now = os.fstat(fd)
+            if (now.st_mtime_ns, now.st_ctime_ns, now.st_size) != (st.st_mtime_ns, st.st_ctime_ns, st.st_size):
+                return None, None
+            return inspect_ooxml(stream, family, deadline=deadline)
+    except OSError:
+        return None, None
 
 
 def count_sources(root, *, manifest: dict | None = None, deadline: float | None = None,
@@ -183,6 +172,7 @@ def count_sources(root, *, manifest: dict | None = None, deadline: float | None 
     """原本を数える。戻り値は `(全体, 追加・変更分)`。
 
     ① 取り込みと同じ歩き方（`scope_infer.safe_files`）で列挙する ② 種類別に件数と大きさを足す
+    守ること: 中身を数えた後は、同じフォルダの残りの列挙時の stat を使わず、実体と stat を確かめ直す（列挙は 1 フォルダの中でまとめて stat する）。
     ③ docx／xlsx／pptx は ZIP の中の XML を軽く数えて派生物とチャンクの見積もりを添える（`measure_ooxml`・時間の上限つき）
     ④ `manifest`（前回取り込みの明細）があれば、無いもの・値が違うものを「追加・変更分」にも足す。
     ⑤ 走査を終えたら、明細にあって見つからなかった件数（明細の件数－見つかった件数）を「消えた分」にする（列挙は同じ原本を 2 回出さない）。
@@ -195,9 +185,18 @@ def count_sources(root, *, manifest: dict | None = None, deadline: float | None 
     if deadline is not None:
         measure_until = min(measure_until, started + max(0.0, deadline - started) / 2)
     n = known = 0
-    for rp, rel in scope_infer.safe_files(root, deadline=deadline):
+    stats: dict = {}
+    measured_in = None   # 最後に中身を数えたフォルダ
+    for rp, rel in scope_infer.safe_files(root, deadline=deadline, stats=stats):
+        st = stats.pop(rel, None)
+        folder = rel.rpartition("/")[0]
         try:
-            st = rp.stat()
+            if folder == measured_in:
+                if os.path.realpath(rp) != str(rp):
+                    continue
+                st = None
+            if st is None:
+                st = rp.stat()
         except OSError:
             continue
         fam = family_of(rel, source_ext, text_ext)
@@ -209,8 +208,8 @@ def count_sources(root, *, manifest: dict | None = None, deadline: float | None 
         est = media = None
         # 更新で変わっていないファイルは数えない（足すのは追加・変更ぶんだけ。ES は今の実測と比べる）。
         if fam in _MEASURED_FAMILIES and (manifest is None or changed) and time.monotonic() < measure_until:
-            est = measure_ooxml(rp, fam, deadline=measure_until)
-            media = count_ooxml_media(rp)
+            est, media = _inspect_listed(rp, fam, st, deadline=measure_until)
+            measured_in = folder
         _add(total, fam, st.st_size, est, registration_rel=rel if not manifest else None, media=media)
         if changed:
             _add(delta, fam, st.st_size, est, registration_rel=rel if not manifest else None, media=media)

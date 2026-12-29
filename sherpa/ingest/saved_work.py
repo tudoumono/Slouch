@@ -3,6 +3,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 from contextlib import contextmanager
@@ -10,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .. import corpus_docs, disk_estimate, json_io, worlds
-from ..es import doc_chunks, initial_volume, rag_chunks, saved_vectors
+from ..es import doc_chunks, embed_cache, initial_volume, rag_chunks, saved_vectors
 from ..publication import binding
 from . import background
 from .derived import conv_cache
@@ -38,6 +39,7 @@ class SavedWork:
         self.world, self.vectors, self.unreadable = world, vectors, unreadable
         self.content: dict[str, Path] = {}
         self.unmeasured = 0   # 埋め込みの対象になりうるのに、文を数えられなかった資料
+        self.read_failed = False   # 読み直せば結果が変わりうる失敗があったか
         self.plans = {n: _Plan(saved_vectors.InputCounter(vectors, dims, unreadable=unreadable)) for n in rows}
         self._root, self._sig = root, sig
         self._rag_exts = rag_chunks._rag_chunk_source_exts()
@@ -49,6 +51,10 @@ class SavedWork:
         if self.vectors is not None:
             self.vectors.close()
 
+    def source_exts(self) -> frozenset:
+        """`find` が原本の属性を見る拡張子。"""
+        return frozenset() if self._sig is None else self._rag_exts
+
     def find(self, rel: str, path: Path) -> bool:
         """今の原本と変換の版で使い回せる変換結果があるか。実際の復元と同じ条件で見る。"""
         if self._sig is None or path.suffix.lower() not in self._rag_exts:
@@ -57,6 +63,7 @@ class SavedWork:
             key = conv_cache._conv_cache_source_key(path, self._sig)
             hit = conv_cache._conv_cache_lookup(self._root, rel, key) if key else None
         except _READ_ERRORS:
+            self.read_failed = True
             return False
         if hit is None:
             return False
@@ -89,6 +96,7 @@ class SavedWork:
             docs = list(corpus_docs._iter_world_documents(
                 self.world, include_rag=True, root=source_root, files=[(path, rel)]))
         except _READ_ERRORS:
+            self.read_failed = True
             return False
         # 文書テキストの切り方は表の行数によらないので、1 回だけ読んで全部の集計に足す。
         return all([self._read(doc, None, family, identity, next(iter(self.plans)), list(self.plans.values()))
@@ -111,11 +119,14 @@ class SavedWork:
         try:
             records, degraded = self._records(doc, derived, rows)
             if degraded is not None:   # 壊れた変換結果の粗い切り方は、量の根拠にしない
-                return degraded.get("reason") == "empty_text"
+                empty = degraded.get("reason") == "empty_text"
+                self.read_failed |= not empty
+                return empty
             if records is None:
                 return False
             initial_volume.count_records(records, family, stats, add)
         except _READ_ERRORS as exc:
+            self.read_failed = True
             _log.warning("保存済みの変換結果か文書テキストを読めないため、原本の見積もりを使います: %s", type(exc).__name__)
             for plan in plans:
                 plan.partial += stats[1]
@@ -150,8 +161,65 @@ class SavedWork:
         except background.StopRequested:
             raise
         except Exception:
+            self.read_failed = True
             _log.warning("保存済みの分を確かめられないため、全件分の容量で確認します: world=%s", self.world, exc_info=True)
             return needs
+
+
+def _file_state(path: Path) -> tuple | None:
+    try:
+        st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size
+
+
+def _slot_state(cache_root: Path, rel: str) -> tuple | None:
+    """変換結果の枠の鍵と中身の状態。鍵が無ければ None（中身だけでは使い回せない）。中身は stat だけで見る。"""
+    meta_path, content = conv_cache._conv_cache_slot(cache_root, rel)
+    key = _file_state(meta_path)
+    if key is None:
+        return None
+    top = _file_state(content)
+    if top is None:
+        return key, None, ()
+
+    def fail(exc):
+        raise exc
+
+    paths = sorted(os.path.join(folder, name)
+                   for folder, _dirs, names in os.walk(content, onerror=fail) for name in names)
+    return key, top, tuple((path, _file_state(Path(path))) for path in paths)
+
+
+def _vectors_state(world: str) -> tuple:
+    path = embed_cache._embed_cache_db_path(world)
+    wal = _file_state(path.with_name(path.name + "-wal"))
+    # 読み取りで開いただけでも空の WAL ができるため、空と無しを区別しない。
+    return saved_vectors._identity(world), str(path), _file_state(path), wal if wal and wal[-1] else None
+
+
+def state_digest(world: str, dim: int, conditions, sources) -> str | None:
+    """容量の判定に使う条件・資料（`(rel, 明細の値)`）・保存済みの結果が同じかを比べる値。確かめられなければ None。
+
+    守ること: 資料は 1 件ずつ読み、溜めない。原本には触れない。
+    """
+    digest = hashlib.sha256()
+
+    def add(*values):
+        digest.update(repr(values).encode("utf-8") + b"\n")
+
+    try:
+        root = conv_cache._conv_cache_root_for(worlds.derived_dir(world) / "md")
+        add(dim, conditions, conv_cache._current_conv_cache_pipeline_sig(), _vectors_state(world) if dim else None)
+        for rel, identity in sources:
+            add(rel, list(identity), _slot_state(root, rel))
+    except background.StopRequested:
+        raise
+    except Exception as exc:
+        _log.warning("前の確認と同じ状態か確かめられないため、数え直します: world=%s・%s", world, type(exc).__name__)
+        return None
+    return digest.hexdigest()
 
 
 def _tree_bytes(root: Path) -> int:

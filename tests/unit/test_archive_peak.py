@@ -45,8 +45,13 @@ def test_low_disk_after_expansion_stops_before_conversion(tmp_path, monkeypatch)
     monkeypatch.setattr(os, "scandir", spy(os.scandir))
     monkeypatch.setattr(os, "listdir", spy(os.listdir))
 
+    stages = []
+
+    def progress(stage, done=None, total=None, *, label=None):
+        stages.append(stage)
+
     def make_state(world, *args):
-        return SimpleNamespace(world=world, manifest={}, reflect=True,
+        return SimpleNamespace(world=world, manifest={}, reflect=True, progress=progress,
                                record=lambda status, **kw: (status, kw))
 
     def scan_once(rs, scan):
@@ -87,7 +92,8 @@ def test_low_disk_after_expansion_stops_before_conversion(tmp_path, monkeypatch)
         "w", replace_row=None, reflect=True, created_by="admin", initial_registration=True)
 
     assert events == ["走査", "空き判定", "展開", "空き判定"], "展開の前後で 1 回ずつ判定する"
-    assert needs_seen[0] < needs_seen[1], "展開後は実測に基づく必要量で判定し直す"
+    assert set(stages) == {"scanning"}, "容量の確認の進み具合は走査の段に出し、変換の段へ進めない"
+    assert needs_seen[0] < needs_seen[1],"展開後は実測に基づく必要量で判定し直す"
     assert status == "failed", "空き不足の回は失敗として記録する"
     assert info["interrupted"] is True, "途中停止として記録する"
     assert info["stop"]["stop_reason"] == "low_disk", "停止理由は空き不足にする"

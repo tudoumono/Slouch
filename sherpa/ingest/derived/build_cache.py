@@ -88,6 +88,8 @@ def _conv_cache_any_hit(run: build_run._BuildRun, rp: Path, rel: str, *, retire_
     sig = conv_cache._conv_cache_pipeline_sig_for(rp, run.conv_cache_pipeline_sig)
     source_ext = rp.suffix.lower()
     if primary is not None:
+        if primary[0].get("password_protected") or primary[0].get("legacy_failure"):
+            return key, primary, None, None, sig   # 変換できなかった知らせは内容一致に使わないので、原本を読まない
         shared = _is_shared_hit(run, primary[1])
         root = run.conv_cache_shared_root if shared else run.conv_cache_root
         meta = json_io.read_json(conv_cache._conv_cache_slot(root, rel)[0], default=None)
